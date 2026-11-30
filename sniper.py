@@ -27,8 +27,36 @@ from strategy import RiskState, Settings, evaluate
 
 log = logging.getLogger("sniper")
 HERE = Path(__file__).parent
-STATE_FILE = HERE / "state.json"
-TRADES_FILE = HERE / "trades.csv"
+# On hosting (Railway) mount a volume and set STATE_DIR=/data, otherwise
+# the spent budget and trade log are lost on every redeploy.
+STATE_DIR = Path(os.environ.get("STATE_DIR") or HERE)
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+STATE_FILE = STATE_DIR / "state.json"
+TRADES_FILE = STATE_DIR / "trades.csv"
+
+
+def env_bool(name: str):
+    v = os.environ.get(name)
+    return None if v is None else v.strip().lower() in ("1", "true", "yes", "да")
+
+
+def load_config(path: str | None) -> dict:
+    """config.toml file → BOT_CONFIG env (whole TOML text) → config.example.toml,
+    then single-value env overrides (handy on Railway)."""
+    if path and Path(path).exists():
+        cfg = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    elif os.environ.get("BOT_CONFIG"):
+        cfg = tomllib.loads(os.environ["BOT_CONFIG"])
+    else:
+        cfg = tomllib.loads((HERE / "config.example.toml").read_text(encoding="utf-8"))
+    if (dry := env_bool("DRY_RUN")) is not None:
+        cfg["dry_run"] = dry
+    if os.environ.get("COLLECTIONS"):
+        cfg["collections"] = [c.strip() for c in os.environ["COLLECTIONS"].split(",") if c.strip()]
+    tg = cfg.setdefault("telegram", {})
+    tg["bot_token"] = os.environ.get("TG_BOT_TOKEN", tg.get("bot_token", ""))
+    tg["chat_id"] = os.environ.get("TG_CHAT_ID", tg.get("chat_id", ""))
+    return cfg
 
 
 class Notifier:
@@ -88,8 +116,13 @@ class Sniper:
             log.info("получаю authData через Telegram-аккаунт…")
             return asyncio.run(fetch_auth_via_telegram(int(a["api_id"]), a["api_hash"]))
         if refresh:
-            sys.exit("authData истёк. Вставьте новый в config.toml (или PORTALS_AUTH) "
-                     "либо укажите api_id/api_hash для автообновления.")
+            # Exiting would make the host restart us in a loop with the same dead
+            # key, so notify once and idle until the key is replaced (redeploy).
+            self.notify.send("🔑 Ключ авторизации Portals истёк, бот на паузе. "
+                             "Вставьте новый в PORTALS_AUTH (или config.toml) и перезапустите.")
+            while True:
+                time.sleep(3600)
+                log.info("жду новый ключ авторизации…")
         auth = self._static_auth()
         if not auth:
             sys.exit("Нет authData: заполните [auth] в config.toml или PORTALS_AUTH.")
@@ -183,10 +216,9 @@ def main():
     ap.add_argument("-c", "--config", default=str(HERE / "config.toml"))
     ap.add_argument("--once", action="store_true")
     args = ap.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
-    with open(args.config, "rb") as f:
-        cfg = tomllib.load(f)
-    Sniper(cfg).run(once=args.once)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
+                        datefmt="%H:%M:%S", stream=sys.stdout)
+    Sniper(load_config(args.config)).run(once=args.once)
 
 
 if __name__ == "__main__":
