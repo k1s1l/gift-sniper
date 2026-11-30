@@ -1,0 +1,37 @@
+# Скопируйте в config.toml и заполните.
+
+# true — только показывает, что купил бы. Начните с этого!
+dry_run = true
+# Сразу выставлять купленный подарок на продажу
+auto_list = true
+poll_interval_sec = 5
+
+# Какие коллекции отслеживать (пусто = все). Лучше брать ликвидные.
+collections = ["Lol Pop", "Snake Box", "Desk Calendar", "Jester Hat", "Homemade Cake"]
+
+[strategy]
+min_discount = 0.15        # покупать, если дешевле рынка минимум на 15%
+min_profit_ton = 0.5       # и чистая прибыль после комиссии ≥ 0.5 TON
+sell_fee = 0.05            # комиссия площадки с продавца (сверьте актуальную!)
+undercut = 0.01            # выставлять на 1% дешевле рынка, чтобы быстрее продать
+min_comparables = 3        # минимум похожих лотов, чтобы доверять цене
+reference_rank = 1         # 1 = рынок по самому дешёвому другому лоту, 2 = по второму
+match_by = "model"         # сравнивать по модели ("model") или по коллекции ("collection")
+max_price_per_gift = 15.0  # не тратить больше N TON на один подарок
+budget_ton = 60.0          # общий лимит трат (оставьте запас на комиссии сети)
+max_buys_per_hour = 3
+
+[auth]
+# Вариант 1: вставить authData вручную (начинается с "tma query_id=..." или "tma user=...").
+# Он живёт ограниченное время, потом нужно вставить новый.
+auth_data = ""
+# Вариант 2: автообновление через ваш Telegram-аккаунт (pip install kurigram).
+# Ключи берутся на https://my.telegram.org → API development tools.
+api_id = ""
+api_hash = ""
+
+[telegram]
+# Уведомления о сделках в ваш чат. Бот создаётся через @BotFather,
+# chat_id можно узнать у @userinfobot. Можно оставить пустым.
+bot_token = ""
+chat_id = ""

@@ -1,0 +1,7 @@
+config.toml
+state.json
+trades.csv
+*.session
+*.session-journal
+__pycache__/
+.venv/

@@ -1,0 +1,147 @@
+"""Small Portals Marketplace client (portals-market.com).
+
+The API is unofficial and can change without notice. Endpoints are the ones
+the Portals web app uses (also documented by the `portalsmp` library).
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from urllib.parse import quote_plus
+
+from curl_cffi import requests
+
+API_URL = "https://portals-market.com/api/"
+
+
+class PortalsError(Exception):
+    def __init__(self, status: int, text: str):
+        super().__init__(f"HTTP {status}: {text[:300]}")
+        self.status = status
+
+
+class AuthExpired(PortalsError):
+    pass
+
+
+def _cap(text: str) -> str:
+    # Portals expects "Plush Pepe", "Durov's Cap" etc.
+    for word in re.findall(r"\w+(?:'\w+)?", text):
+        text = text.replace(word, word[0].upper() + word[1:], 1)
+    return text
+
+
+def _list_param(values) -> str:
+    if isinstance(values, str):
+        values = [values]
+    return "%2C".join(quote_plus(_cap(v)) for v in values)
+
+
+@dataclass
+class Listing:
+    id: str
+    name: str          # collection, e.g. "Plush Pepe"
+    number: int | None # gift number in collection
+    price: float
+    model: str | None
+    backdrop: str | None
+    symbol: str | None
+    floor_price: float | None  # collection floor as reported by Portals
+    raw: dict
+
+    @classmethod
+    def from_api(cls, d: dict) -> "Listing":
+        attrs = {a.get("type"): a.get("value") for a in d.get("attributes") or []}
+        fp = d.get("floor_price")
+        return cls(
+            id=d["id"],
+            name=d.get("name", ""),
+            number=d.get("external_collection_number"),
+            price=float(d["price"]),
+            model=attrs.get("model"),
+            backdrop=attrs.get("backdrop"),
+            symbol=attrs.get("symbol"),
+            floor_price=float(fp) if fp else None,
+            raw=d,
+        )
+
+    def title(self) -> str:
+        return f"{self.name} #{self.number} ({self.model} / {self.backdrop} / {self.symbol})"
+
+    def url(self) -> str:
+        slug = self.name.replace(" ", "").replace("'", "").replace("-", "")
+        return f"https://t.me/nft/{slug}-{self.number}"
+
+
+class PortalsClient:
+    def __init__(self, auth_data: str, timeout: float = 15):
+        self.timeout = timeout
+        self.set_auth(auth_data)
+
+    def set_auth(self, auth_data: str):
+        auth_data = auth_data.strip()
+        if not auth_data.startswith("tma "):
+            auth_data = "tma " + auth_data
+        self.headers = {
+            "Authorization": auth_data,
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://portals-market.com",
+            "Referer": "https://portals-market.com/",
+        }
+
+    def _req(self, method: str, path: str, **kw):
+        r = requests.request(method, API_URL + path, headers=self.headers,
+                             impersonate="chrome", timeout=self.timeout, **kw)
+        if r.status_code in (401, 403):
+            raise AuthExpired(r.status_code, r.text)
+        if r.status_code not in (200, 204):
+            raise PortalsError(r.status_code, r.text)
+        return r.json() if r.status_code == 200 and r.content else None
+
+    # ---- read ----
+    def search(self, *, collections=None, model=None, sort="latest",
+               limit=20, offset=0, max_price: float | None = None) -> list[Listing]:
+        sorts = {"latest": "listed_at+desc", "price_asc": "price+asc"}
+        q = f"nfts/search?offset={offset}&limit={limit}&sort_by={sorts[sort]}&status=listed"
+        if max_price is not None:
+            q += f"&min_price=0&max_price={int(max_price) + 1}"
+        if collections:
+            q += f"&filter_by_collections={_list_param(collections)}"
+        if model:
+            q += f"&filter_by_models={_list_param(model)}"
+        data = self._req("GET", q) or {}
+        return [Listing.from_api(x) for x in data.get("results") or []]
+
+    def balance(self) -> dict:
+        return self._req("GET", "users/wallets/") or {}
+
+    # ---- write ----
+    def buy(self, listing: Listing):
+        # The exact current price is sent: if the seller changed it, the buy fails.
+        payload = {"nft_details": [{"id": listing.id, "price": listing.raw["price"]}]}
+        return self._req("POST", "nfts", json=payload)
+
+    def list_for_sale(self, nft_id: str, price: float):
+        payload = {"nft_prices": [{"nft_id": nft_id, "price": f"{price:.2f}"}]}
+        return self._req("POST", "nfts/bulk-list", json=payload)
+
+
+async def fetch_auth_via_telegram(api_id: int, api_hash: str, session: str = "account") -> str:
+    """Get fresh authData by opening the Portals mini app from your own
+    Telegram account (needs `pip install kurigram`). First run asks for
+    your phone number and login code in the terminal."""
+    from urllib.parse import unquote
+    from pyrogram import Client
+    from pyrogram.raw.functions.messages import RequestAppWebView
+    from pyrogram.raw.functions.users import GetUsers
+    from pyrogram.raw.types import InputBotAppShortName, InputUser
+
+    async with Client(session, api_id=api_id, api_hash=api_hash) as client:
+        peer = await client.resolve_peer("portals")
+        bot_raw = (await client.invoke(GetUsers(id=[peer])))[0]
+        bot = InputUser(user_id=bot_raw.id, access_hash=bot_raw.access_hash)
+        wv = await client.invoke(RequestAppWebView(
+            peer=peer, app=InputBotAppShortName(bot_id=bot, short_name="market"),
+            platform="desktop"))
+        init = unquote(wv.url.split("tgWebAppData=", 1)[1].split("&tgWebAppVersion", 1)[0])
+        return f"tma {init}"
