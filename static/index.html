@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Gift Sniper</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-secondary-bg-color, #0f1115);
+    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #1a1d24));
+    --text: var(--tg-theme-text-color, #f2f3f5);
+    --hint: var(--tg-theme-hint-color, #8b919c);
+    --accent: var(--tg-theme-button-color, #3b82f6);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --link: var(--tg-theme-link-color, #60a5fa);
+    --sep: color-mix(in srgb, var(--hint) 22%, transparent);
+    --soft: color-mix(in srgb, var(--hint) 12%, transparent);
+    --good: #22c55e; --bad: #ef4444; --warn: #f59e0b;
+    --good-soft: color-mix(in srgb, var(--good) 16%, transparent);
+    --bad-soft: color-mix(in srgb, var(--bad) 16%, transparent);
+    --warn-soft: color-mix(in srgb, var(--warn) 18%, transparent);
+    --r: 16px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; }
+  body { padding: 12px 12px calc(24px + env(safe-area-inset-bottom)); max-width: 640px; margin: 0 auto; }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+  .num { font-variant-numeric: tabular-nums; }
+  .hint { color: var(--hint); }
+  .card { background: var(--card); border-radius: var(--r); padding: 14px; margin-bottom: 10px; }
+
+  header { display: flex; align-items: center; justify-content: space-between; padding: 4px 4px 12px; }
+  header h1 { font-size: 22px; margin: 0; letter-spacing: -.3px; }
+  header .sub { font-size: 12px; margin-top: 2px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .pill i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .pill.running { color: var(--good); background: var(--good-soft); }
+  .pill.running i { animation: pulse 1.6s infinite; }
+  .pill.paused { color: var(--hint); background: var(--soft); }
+  .pill.error, .pill.no_auth { color: var(--bad); background: var(--bad-soft); }
+  @keyframes pulse { 50% { opacity: .35; } }
+
+  .seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--soft); border-radius: 12px; padding: 3px; gap: 3px; }
+  .seg button { padding: 9px 6px; border-radius: 10px; font-weight: 600; color: var(--hint); }
+  .seg button.on { background: var(--card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+  .seg button.on.live { color: var(--warn); }
+  .modehint { font-size: 13px; margin: 10px 2px 12px; }
+  .modehint b { color: var(--warn); }
+  .big { width: 100%; padding: 14px; border-radius: 14px; font-weight: 700; font-size: 16px;
+    background: var(--accent); color: var(--accent-text); }
+  .big.stop { background: var(--soft); color: var(--text); }
+  .banner { display: none; border-radius: 12px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px;
+    background: var(--bad-soft); color: var(--bad); }
+  .banner.show { display: block; }
+  .banner button { color: var(--link); font-weight: 600; padding: 0; margin-top: 4px; }
+
+  .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px; }
+  .stat { background: var(--card); border-radius: var(--r); padding: 12px 14px; min-width: 0; }
+  .stat .k { font-size: 12px; color: var(--hint); }
+  .stat .v { font-size: 22px; font-weight: 700; margin-top: 2px; letter-spacing: -.3px; }
+  .stat .v small { font-size: 13px; font-weight: 500; color: var(--hint); }
+  .bar { height: 5px; border-radius: 3px; background: var(--soft); margin-top: 8px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width .4s; }
+  .pos { color: var(--good); }
+
+  .tabs { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 6px 0 10px; }
+  .tabs .seg { grid-template-columns: 1fr 1fr 1fr; }
+  .view { display: none; } .view.on { display: block; }
+
+  .row { display: flex; align-items: center; gap: 11px; padding: 10px 0; border-bottom: 1px solid var(--sep); }
+  .row:last-child { border-bottom: 0; }
+  .ava { width: 42px; height: 42px; border-radius: 12px; flex: none; background: var(--soft) center/cover;
+    display: grid; place-items: center; font-weight: 700; color: var(--hint); }
+  .mid { flex: 1; min-width: 0; }
+  .mid .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mid .s { font-size: 12px; color: var(--hint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .end { text-align: right; flex: none; }
+  .end .p { font-weight: 600; }
+  .badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; margin-top: 3px; }
+  .badge.buy { color: var(--good); background: var(--good-soft); }
+  .badge.skip { color: var(--hint); background: var(--soft); }
+  .badge.dry { color: var(--warn); background: var(--warn-soft); }
+  .empty { text-align: center; color: var(--hint); padding: 28px 10px; font-size: 14px; }
+  .empty b { display: block; font-size: 28px; margin-bottom: 6px; }
+
+  .group-t { font-size: 13px; color: var(--hint); text-transform: uppercase; letter-spacing: .4px; margin: 14px 6px 6px; }
+  .field { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--sep); }
+  .field:last-child { border-bottom: 0; }
+  .field label { flex: 1; min-width: 0; }
+  .field label small { display: block; color: var(--hint); font-size: 12px; }
+  .inp { display: flex; align-items: center; gap: 4px; background: var(--soft); border-radius: 10px; padding: 0 10px; }
+  .inp input, .inp select { width: 70px; border: 0; background: none; color: var(--text); font: inherit;
+    padding: 8px 0; text-align: right; outline: none; }
+  .inp select { width: auto; text-align: left; }
+  .inp span { color: var(--hint); font-size: 13px; }
+  .switch { width: 46px; height: 28px; border-radius: 14px; background: var(--soft); position: relative; flex: none; transition: background .2s; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: transform .2s; }
+  .switch.on { background: var(--good); } .switch.on::after { transform: translateX(18px); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0 10px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--soft); border-radius: 999px; padding: 6px 6px 6px 12px; font-size: 13px; }
+  .chip button { width: 20px; height: 20px; border-radius: 50%; background: var(--sep); font-size: 12px; line-height: 20px; }
+  .addrow { display: flex; gap: 8px; }
+  .addrow input, textarea { flex: 1; min-width: 0; border: 0; background: var(--soft); color: var(--text); border-radius: 10px;
+    padding: 10px 12px; font: inherit; outline: none; }
+  textarea { width: 100%; height: 80px; resize: vertical; font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+  .btn2 { padding: 10px 14px; border-radius: 10px; background: var(--soft); font-weight: 600; color: var(--link); }
+  .btn-danger { width: 100%; padding: 12px; border-radius: 12px; background: var(--bad-soft); color: var(--bad); font-weight: 600; }
+  .save { margin-top: 12px; }
+  .toast { position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px);
+    background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 12px; font-size: 14px; font-weight: 600;
+    opacity: 0; transition: .25s; pointer-events: none; max-width: calc(100% - 32px); text-align: center; }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  #gate { display: none; text-align: center; padding: 80px 20px; }
+  #gate b { font-size: 44px; display: block; margin-bottom: 10px; }
+  .loading #app { opacity: .4; }
+</style>
+</head>
+<body class="loading">
+<div id="gate"><b>🔒</b><div id="gate-text">Откройте панель через кнопку «Панель» в вашем Telegram-боте.</div></div>
+
+<div id="app">
+  <header>
+    <div>
+      <h1>Gift Sniper</h1>
+      <div class="sub hint" id="sub">подключение…</div>
+    </div>
+    <span class="pill paused" id="pill"><i></i><span>…</span></span>
+  </header>
+
+  <div class="card">
+    <div class="banner" id="banner"><div id="banner-text"></div>
+      <button id="banner-btn" hidden>Вставить новый ключ →</button></div>
+    <div class="seg" id="mode">
+      <button data-dry="1">🧪 Пробный</button>
+      <button data-dry="0">💰 Боевой</button>
+    </div>
+    <div class="modehint hint" id="modehint"></div>
+    <button class="big" id="toggle">…</button>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="k" id="spent-k">Потрачено</div>
+      <div class="v num" id="spent">–</div><div class="bar"><i id="spentbar" style="width:0"></i></div></div>
+    <div class="stat"><div class="k">Ожидаемая прибыль</div><div class="v num pos" id="profit">–</div></div>
+    <div class="stat"><div class="k">Куплено подарков</div><div class="v num" id="bought">–</div></div>
+    <div class="stat"><div class="k">Покупок за час</div><div class="v num" id="hour">–</div></div>
+  </div>
+
+  <div class="tabs"><div class="seg" id="tabs">
+    <button data-tab="feed" class="on">Лента</button>
+    <button data-tab="deals">Сделки</button>
+    <button data-tab="settings">Настройки</button>
+  </div></div>
+
+  <div class="view on" id="v-feed"><div class="card" id="feed"></div></div>
+  <div class="view" id="v-deals"><div class="card" id="deals"></div></div>
+
+  <div class="view" id="v-settings">
+    <div class="group-t">Когда покупать</div>
+    <div class="card" id="f-buy"></div>
+    <div class="group-t">Лимиты</div>
+    <div class="card" id="f-limits"></div>
+    <div class="group-t">Продажа</div>
+    <div class="card" id="f-sell"></div>
+    <div class="group-t">Коллекции</div>
+    <div class="card">
+      <div class="chips" id="chips"></div>
+      <div class="addrow"><input id="col-in" list="col-list" placeholder="Например, Lol Pop">
+        <button class="btn2" id="col-add">Добавить</button></div>
+      <datalist id="col-list"></datalist>
+      <div class="hint" style="font-size:12px;margin-top:8px">Пусто = все коллекции. Лучше выбирать ликвидные.</div>
+    </div>
+    <button class="big save" id="save">Сохранить настройки</button>
+
+    <div class="group-t" id="key-anchor">Ключ Portals</div>
+    <div class="card">
+      <div class="hint" style="font-size:13px;margin-bottom:8px" id="key-status"></div>
+      <textarea id="key" placeholder="tma query_id=… или tma user=…" autocomplete="off" spellcheck="false"></textarea>
+      <button class="btn2" id="key-save" style="margin-top:8px;width:100%">Сохранить ключ</button>
+    </div>
+
+    <div class="group-t">Опасная зона</div>
+    <div class="card"><button class="btn-danger" id="reset">Обнулить счётчик трат</button>
+      <div class="hint" style="font-size:12px;margin-top:8px">Обнуляется счётчик текущего режима (пробного или боевого). Подарки и история не удаляются.</div></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ton = (v) => (v == null ? "–" : (+v).toFixed(2).replace(/\.00$/, ""));
+const COLLECTIONS = ["Plush Pepe","Loot Bag","Bow Tie","Heroic Helmet","Durov's Cap","Nail Bracelet","Swiss Watch","Bonded Ring","Precious Peach","Gem Signet","Vintage Cigar","Light Sword","Toy Bear","Neko Helmet","Lol Pop","Ion Gem","Astral Shard","Sharp Tongue","Diamond Ring","Restless Jar","Signet Ring","Scared Cat","Easter Egg","Genie Lamp","Electric Skull","Perfume Bottle","Voodoo Doll","Kissed Frog","Hanging Star","Magic Potion","Tama Gadget","Top Hat","Desk Calendar","Sleigh Bell","Flying Broom","Trapped Heart","Love Potion","Eternal Rose","Mad Pumpkin","Eternal Candle","Sakura Flower","Snow Globe","Mini Oscar","Record Player","Love Candle","Evil Eye","Witch Hat","Crystal Ball","Bunny Muffin","Spy Agaric","Skull Flower","Homemade Cake","Holiday Drink","Jelly Bunny","Party Sparkler","Big Year","Ginger Cookie","Pet Snake","Jack-in-the-Box","Snow Mittens","B-Day Candle","Berry Box","Xmas Stocking","Jingle Bells","Candy Cane","Santa Hat","Cookie Heart","Spiced Wine","Hex Pot","Lunar Snake","Hypno Lollipop","Star Notepad","Snake Box","Jester Hat","Winter Wreath"];
+$("col-list").innerHTML = COLLECTIONS.map((c) => `<option value="${esc(c)}">`).join("");
+
+// [key, label, hint, unit, kind] — kind "pct" is shown ×100
+const FIELDS = {
+  "f-buy": [["min_discount","Мин. скидка от рынка","дешевле похожих лотов на","%","pct"],
+            ["min_profit_ton","Мин. прибыль","после комиссии","TON"],
+            ["min_comparables","Похожих лотов","чтобы доверять цене","шт"],
+            ["match_by","Сравнивать по","","","select"]],
+  "f-limits": [["max_price_per_gift","Макс. цена подарка","","TON"],
+               ["budget_ton","Общий бюджет","сумма всех покупок","TON"],
+               ["max_buys_per_hour","Покупок в час","","шт"]],
+  "f-sell": [["auto_list","Сразу выставлять на продажу","после покупки","","switch"],
+             ["undercut","Дешевле рынка на","чтобы продать быстрее","%","pct"],
+             ["sell_fee","Комиссия площадки","сверьте с Portals","%","pct"]],
+};
+
+let S = null, cols = [], formReady = false, busy = false;
+
+function haptic(t) { try { tg.HapticFeedback.impactOccurred(t || "light"); } catch (e) {} }
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 2200); }
+function confirmBox(text) {
+  return new Promise((res) => { try { tg.showConfirm(text, res); } catch (e) { res(confirm(text)); } });
+}
+
+async function api(path, body) {
+  const r = await fetch(path, { method: body ? "POST" : "GET",
+    headers: { "X-Init-Data": tg ? tg.initData : "", "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({ error: "Сервер не отвечает" }));
+  if (!r.ok) throw Object.assign(new Error(j.error || r.status), { status: r.status });
+  return j;
+}
+
+function ago(s) {
+  if (s == null) return "ещё не сканировал";
+  if (s < 60) return `скан ${s} с назад`;
+  return `скан ${Math.round(s / 60)} мин назад`;
+}
+function when(t) { const d = new Date(t * 1000);
+  return d.toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }); }
+function avatar(photo, name) {
+  return photo ? `<div class="ava" style="background-image:url('${esc(photo)}')"></div>`
+               : `<div class="ava">${esc((name || "?")[0])}</div>`;
+}
+
+function render() {
+  const st = S.status;
+  const pill = $("pill");
+  pill.className = "pill " + st;
+  pill.querySelector("span").textContent = { running: "Работает", paused: "Пауза", error: "Ошибка", no_auth: "Нет ключа" }[st] || st;
+  $("sub").textContent = `${ago(S.last_scan_ago)} · проверок: ${S.scans}`;
+
+  const ban = $("banner");
+  ban.classList.toggle("show", !!S.error && st !== "paused");
+  $("banner-text").textContent = S.error || "";
+  $("banner-btn").hidden = st !== "no_auth";
+
+  document.querySelectorAll("#mode button").forEach((b) => {
+    const on = (b.dataset.dry === "1") === S.dry_run;
+    b.classList.toggle("on", on); b.classList.toggle("live", on && !S.dry_run);
+  });
+  $("modehint").innerHTML = S.dry_run
+    ? "Бот только показывает, что купил бы. Деньги не тратятся."
+    : "<b>Бот покупает за реальные TON</b> в пределах бюджета.";
+  const tgl = $("toggle");
+  tgl.textContent = S.paused ? "▶️ Запустить" : "⏸️ Пауза";
+  tgl.classList.toggle("stop", !S.paused);
+
+  const b = S.strategy.budget_ton;
+  $("spent-k").textContent = S.dry_run ? "Потрачено (пробно)" : "Потрачено";
+  $("spent").innerHTML = `${ton(S.spent)} <small>/ ${ton(b)} TON</small>`;
+  $("spentbar").style.width = Math.min(100, b ? (S.spent / b) * 100 : 0) + "%";
+  $("profit").innerHTML = `${S.expected_profit > 0 ? "+" : ""}${ton(S.expected_profit)} <small>TON</small>`;
+  $("bought").textContent = S.bought;
+  $("hour").innerHTML = `${S.buys_hour} <small>/ ${S.strategy.max_buys_per_hour}</small>`;
+
+  $("feed").innerHTML = S.feed.length ? S.feed.map((f) => `
+    <div class="row">${avatar(f.photo, f.name)}
+      <div class="mid"><div class="t">${esc(f.name)} #${esc(f.number)}</div>
+        <div class="s">${esc(f.reason)}</div></div>
+      <div class="end"><div class="p num">${ton(f.price)} TON</div>
+        <div class="hint num" style="font-size:12px">рынок ${ton(f.ref)}</div>
+        <span class="badge ${f.buy ? "buy" : "skip"}">${f.buy ? "ВЫГОДНО" : f.discount != null && f.discount >= 0.01 ? `−${Math.round(f.discount * 100)}%` : "не дешевле"}</span></div>
+    </div>`).join("")
+    : `<div class="empty"><b>👀</b>Новых лотов пока не было.<br>Бот проверяет Portals каждые несколько секунд.</div>`;
+
+  $("deals").innerHTML = S.positions.length ? S.positions.map((p) => `
+    <div class="row" data-url="${esc(p.url)}">${avatar(p.photo, p.name)}
+      <div class="mid"><div class="t">${esc(p.name)} #${esc(p.number)}</div>
+        <div class="s">${when(p.t)} · ${esc(p.model || "")}</div></div>
+      <div class="end"><div class="p num">${ton(p.buy)} → ${ton(p.sell)}</div>
+        <div class="num pos" style="font-size:13px;font-weight:600">+${ton(p.profit)} TON</div>
+        ${p.dry ? `<span class="badge dry">ПРОБНАЯ</span>` : p.list ? `<span class="badge buy">ВЫСТАВЛЕН</span>` : ""}</div>
+    </div>`).join("")
+    : `<div class="empty"><b>🎁</b>Покупок пока нет.<br>Здесь появятся подарки, которые бот купил${S.dry_run ? " бы" : ""}.</div>`;
+
+  $("key-status").textContent = S.auth_set ? `Ключ установлен (${S.auth_hint}). Вставьте новый, когда старый истечёт.` : "Ключ не установлен.";
+  if (!formReady) buildForm();
+}
+
+function buildForm() {
+  formReady = true;
+  for (const [box, list] of Object.entries(FIELDS)) {
+    $(box).innerHTML = list.map(([k, label, hint, unit, kind]) => {
+      let ctl;
+      if (kind === "switch") ctl = `<button class="switch ${S.auto_list ? "on" : ""}" data-k="${k}"></button>`;
+      else if (kind === "select") ctl = `<div class="inp"><select data-k="${k}">
+          <option value="model" ${S.strategy[k] === "model" ? "selected" : ""}>модели</option>
+          <option value="collection" ${S.strategy[k] === "collection" ? "selected" : ""}>коллекции</option></select></div>`;
+      else { const v = S.strategy[k]; const shown = kind === "pct" ? +(v * 100).toFixed(2) : v;
+        ctl = `<div class="inp"><input type="number" inputmode="decimal" step="any" data-k="${k}" data-kind="${kind || ""}" value="${shown}"><span>${unit}</span></div>`; }
+      return `<div class="field"><label>${label}${hint ? `<small>${hint}</small>` : ""}</label>${ctl}</div>`;
+    }).join("");
+  }
+  document.querySelectorAll(".switch").forEach((s) => s.onclick = () => { s.classList.toggle("on"); haptic(); });
+  cols = [...S.collections];
+  renderChips();
+}
+
+function renderChips() {
+  $("chips").innerHTML = cols.length ? cols.map((c, i) =>
+    `<span class="chip">${esc(c)}<button data-i="${i}" aria-label="Убрать">✕</button></span>`).join("")
+    : `<span class="hint" style="font-size:13px">Все коллекции</span>`;
+  $("chips").querySelectorAll("button").forEach((b) => b.onclick = () => { cols.splice(+b.dataset.i, 1); renderChips(); haptic(); });
+}
+
+function addCol() {
+  const v = $("col-in").value.trim();
+  if (!v) return;
+  const match = COLLECTIONS.find((c) => c.toLowerCase() === v.toLowerCase()) || v;
+  if (!cols.includes(match)) cols.push(match);
+  $("col-in").value = ""; renderChips(); haptic();
+}
+
+async function act(fn, ok) {
+  if (busy) return; busy = true;
+  try { S = await fn(); render(); if (ok) toast(ok); try { tg.HapticFeedback.notificationOccurred("success"); } catch (e) {} }
+  catch (e) { toast(e.message); try { tg.HapticFeedback.notificationOccurred("error"); } catch (_) {} }
+  finally { busy = false; }
+}
+
+async function refresh() {
+  if (busy) return;
+  try { S = await api("/api/state"); document.body.classList.remove("loading"); render(); }
+  catch (e) {
+    if (e.status === 403 || e.status === 503) { $("app").style.display = "none"; $("gate").style.display = "block"; $("gate-text").textContent = e.message; }
+    else $("sub").textContent = "нет связи с сервером…";
+  }
+}
+
+// ---- events ----
+$("tabs").onclick = (e) => { const b = e.target.closest("button"); if (!b) return; haptic();
+  document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("on", x === b));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("on", v.id === "v-" + b.dataset.tab)); };
+
+$("mode").onclick = async (e) => {
+  const b = e.target.closest("button"); if (!b || !S) return;
+  const dry = b.dataset.dry === "1"; if (dry === S.dry_run) return;
+  if (!dry && !(await confirmBox(`Включить боевой режим? Бот начнёт покупать подарки за реальные TON (бюджет ${ton(S.strategy.budget_ton)} TON).`))) return;
+  act(() => api("/api/control", { action: dry ? "dry_on" : "dry_off" }), dry ? "Пробный режим" : "Боевой режим включён");
+};
+$("toggle").onclick = () => act(() => api("/api/control", { action: S.paused ? "resume" : "pause" }), S.paused ? "Запущен" : "На паузе");
+
+$("save").onclick = () => {
+  const strategy = {};
+  document.querySelectorAll("[data-k]").forEach((el) => {
+    const k = el.dataset.k;
+    if (k === "auto_list") return;
+    if (el.tagName === "SELECT") strategy[k] = el.value;
+    else { let v = parseFloat(String(el.value).replace(",", ".")); if (el.dataset.kind === "pct") v = v / 100; strategy[k] = v; }
+  });
+  const auto_list = document.querySelector(".switch[data-k=auto_list]").classList.contains("on");
+  act(() => api("/api/settings", { strategy, collections: cols, auto_list }), "Настройки сохранены");
+};
+$("col-add").onclick = addCol;
+$("col-in").onkeydown = (e) => { if (e.key === "Enter") addCol(); };
+
+$("key-save").onclick = () => { const k = $("key").value.trim(); if (!k) return toast("Вставьте ключ");
+  act(async () => { const r = await api("/api/auth", { auth_data: k }); $("key").value = ""; return r; }, "Ключ сохранён"); };
+$("banner-btn").onclick = () => { document.querySelector('#tabs [data-tab="settings"]').click();
+  setTimeout(() => $("key-anchor").scrollIntoView({ behavior: "smooth" }), 50); };
+$("reset").onclick = async () => { if (await confirmBox("Обнулить счётчик потраченного бюджета?"))
+  act(() => api("/api/control", { action: "reset_budget" }), "Бюджет обнулён"); };
+$("deals").onclick = (e) => { const r = e.target.closest("[data-url]"); if (!r) return;
+  try { tg.openTelegramLink(r.dataset.url); } catch (_) { window.open(r.dataset.url); } };
+
+// ---- start ----
+if (!tg || !tg.initData) {
+  $("app").style.display = "none"; $("gate").style.display = "block";
+} else {
+  tg.ready(); tg.expand();
+  try { tg.setHeaderColor("secondary_bg_color"); tg.setBackgroundColor("secondary_bg_color"); } catch (e) {}
+  refresh(); setInterval(refresh, 3000);
+}
+</script>
+</body>
+</html>
