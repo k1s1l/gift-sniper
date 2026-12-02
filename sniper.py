@@ -64,6 +64,19 @@ def load_config(path: str | None) -> dict:
     return cfg
 
 
+def key_problem(key: str) -> str:
+    """Why a Portals key can't be used, or "" if it looks fine."""
+    key = (key or "").strip()
+    if not key:
+        return "Нет ключа авторизации Portals"
+    if not key.isascii():
+        return ("Ключ Portals неверный: в нём русские буквы (похоже на заглушку). "
+                "Вставьте настоящий ключ в панели или в PORTALS_AUTH")
+    if len(key) < 20:
+        return "Ключ Portals слишком короткий: скопируйте его целиком"
+    return ""
+
+
 class Notifier:
     def __init__(self, token: str = "", chat_id: str = ""):
         self.token, self.chat_id = token, chat_id
@@ -138,9 +151,12 @@ class Sniper:
             self.state.setdefault(k, v)
         self.seen = set(self.state["seen"])
 
-        self.client = PortalsClient(self.auth_data) if self.auth_data else None
-        self.status = "running" if self.client else "no_auth"
-        self.last_error = "" if self.client else "Нет ключа авторизации Portals"
+        problem = key_problem(self.auth_data)
+        self.client = None if problem else PortalsClient(self.auth_data)
+        self.status = "no_auth" if problem else "running"
+        self.last_error = problem
+        if problem:
+            log.warning(problem)
         self.last_scan = 0.0
         self.scans = 0
         self.started = time.time()
@@ -192,6 +208,8 @@ class Sniper:
 
     # ---- control API (used by the Mini App) ----
     def set_auth(self, auth_data: str):
+        if problem := key_problem(auth_data):
+            raise ValueError(problem)
         with self.lock:
             self.auth_data = auth_data.strip()
             self.client = PortalsClient(self.auth_data)
@@ -263,7 +281,7 @@ class Sniper:
                 "bought": len(mine),
                 "expected_profit": round(sum(p.get("profit") or 0 for p in mine), 2),
                 "strategy": asdict(self.s), "collections": self.collections,
-                "auth_set": bool(self.auth_data),
+                "auth_set": bool(self.auth_data) and not key_problem(self.auth_data),
                 "auth_hint": ("…" + self.auth_data[-6:]) if self.auth_data else "",
                 "feed": list(self.feed)[::-1],
                 "positions": pos[::-1][:100],
@@ -386,7 +404,7 @@ def main():
     sniper = Sniper(load_config(args.config))
     if args.once:
         if sniper.client is None:
-            sys.exit("Нет authData: заполните [auth] в config.toml или PORTALS_AUTH.")
+            sys.exit(sniper.last_error)
         return sniper.run(once=True)
     if os.environ.get("PORT"):
         import web

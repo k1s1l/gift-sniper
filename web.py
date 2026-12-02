@@ -122,10 +122,7 @@ def make_handler(sniper):
                 elif path == "/api/settings":
                     sniper.update_settings(body)
                 elif path == "/api/auth":
-                    key = str(body.get("auth_data", "")).strip()
-                    if len(key) < 20:
-                        raise ValueError("Ключ слишком короткий: скопируйте его целиком")
-                    sniper.set_auth(key)
+                    sniper.set_auth(str(body.get("auth_data", "")))
                 else:
                     return self._json(404, {"error": "not found"})
             except ValueError as e:
@@ -136,18 +133,34 @@ def make_handler(sniper):
 
 
 def setup_menu_button(sniper):
+    """Set the «Панель» button. Telegram refuses it until the owner has pressed
+    Start in the bot, so keep retrying for a while instead of giving up."""
     url = public_url()
     if not (url and sniper.notify.token and sniper.notify.chat_id):
-        log.warning("Кнопка мини-аппа не настроена: нужен публичный домен и TG_BOT_TOKEN/TG_CHAT_ID")
+        log.warning("Кнопка мини-аппа не настроена: нужен публичный домен (Generate Domain) "
+                    "и переменные TG_BOT_TOKEN / TG_CHAT_ID")
         return
-    r = sniper.notify.api("setChatMenuButton", {
-        "chat_id": sniper.notify.chat_id,
-        "menu_button": {"type": "web_app", "text": "Панель", "web_app": {"url": url + "/"}}})
-    log.info("кнопка «Панель» в боте → %s (%s)", url, "ok" if r and r.get("ok") else r)
+    for attempt in range(120):
+        r = sniper.notify.api("setChatMenuButton", {
+            "chat_id": sniper.notify.chat_id,
+            "menu_button": {"type": "web_app", "text": "Панель", "web_app": {"url": url + "/"}}})
+        if r and r.get("ok"):
+            log.info("кнопка «Панель» в боте → %s", url)
+            if attempt:
+                sniper.notify.send("✅ Бот на связи. Кнопка «Панель» слева от поля ввода.")
+            return
+        desc = (r or {}).get("description", r)
+        if attempt == 0:
+            log.warning("кнопка «Панель» не установлена: %s. Откройте своего бота в Telegram и "
+                        "нажмите Start, и проверьте TG_CHAT_ID (ваш Id из @userinfobot). "
+                        "Пробую снова каждую минуту.", desc)
+        time.sleep(60)
+    log.error("кнопку «Панель» так и не удалось установить: %s", desc)
 
 
 def serve(sniper, port: int):
-    setup_menu_button(sniper)
+    import threading
+    threading.Thread(target=setup_menu_button, args=(sniper,), daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(sniper))
     log.info("панель слушает порт %s", port)
     srv.serve_forever()
