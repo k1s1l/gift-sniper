@@ -125,8 +125,9 @@ class PortalsClient:
             "Referer": SITE + "/",
         }
 
-    def _req(self, method: str, path: str, **kw):
-        _throttle()
+    def _req(self, method: str, path: str, urgent: bool = False, **kw):
+        if not urgent:  # a buy must not wait in the queue behind price lookups
+            _throttle()
         r = requests.request(method, API_URL + path, headers=self.headers,
                              impersonate="chrome", timeout=self.timeout, **kw)
         if r.status_code == 429:
@@ -185,7 +186,7 @@ class PortalsClient:
     def buy(self, listing: Listing):
         # The exact current price is sent: if the seller changed it, the buy fails.
         payload = {"nft_details": [{"id": listing.id, "price": listing.raw["price"]}]}
-        return self._req("POST", "nfts", json=payload)
+        return self._req("POST", "nfts", urgent=True, json=payload)
 
     def list_for_sale(self, nft_id: str, price: float):
         payload = {"nft_prices": [{"nft_id": nft_id, "price": f"{price:.2f}"}]}

@@ -198,6 +198,10 @@
   <div class="view" id="v-sold"><div class="listhead"><span>Проданные подарки</span><span id="sold-sum"></span></div><div class="list" id="sold"></div></div>
 
   <div class="view" id="v-settings">
+    <div class="group-t">Скорость</div>
+    <div class="card"><div class="field"><label>⚡ Быстрый режим<small>новые лоты каждые 2–3 сек, покупка без лишних проверок</small></label>
+      <button class="switch" id="fast"></button></div>
+      <div class="note">Бот заранее держит свежие цены рынка и покупает сразу, как только видит выгодный лот. Если Portals начнёт ограничивать запросы, бот сам притормозит.</div></div>
     <div class="group-t">Когда покупать</div>
     <div class="card" id="f-buy"></div>
     <div class="group-t">Лимиты</div>
@@ -332,6 +336,7 @@ function render() {
   const tgl = $("toggle");
   tgl.textContent = S.paused ? "▶️ Пуск" : "⏸️ Пауза";
   tgl.classList.toggle("go", S.paused);
+  $("fast").classList.toggle("on", !!S.fast);
 
   $("st-hold").textContent = S.holding;
   $("st-sold").textContent = S.sold;
@@ -395,7 +400,7 @@ function buildForm() {
       return `<div class="field"><label>${label}${hint ? `<small>${hint}</small>` : ""}</label>${ctl}</div>`;
     }).join("");
   }
-  document.querySelectorAll(".switch").forEach((s) => s.onclick = () => { s.classList.toggle("on"); haptic(); });
+  document.querySelectorAll(".switch[data-k]").forEach((s) => s.onclick = () => { s.classList.toggle("on"); haptic(); });
   $("report").value = String(S.report_hour);
   cols = [...S.collections];
   renderChips();
@@ -443,6 +448,8 @@ $("mode").onclick = async (e) => {
   if (!dry && !(await confirmBox(`Включить боевой режим? Бот начнёт покупать подарки за реальные TON (бюджет ${ton(S.strategy.budget_ton)} TON, до ${ton(S.strategy.max_price_per_gift)} TON за подарок).`))) return;
   act(() => api("/api/control", { action: dry ? "dry_on" : "dry_off" }), dry ? "Пробный режим" : "Боевой режим включён");
 };
+$("fast").onclick = () => { const on = !S.fast; $("fast").classList.toggle("on", on);
+  act(() => api("/api/control", { action: on ? "fast_on" : "fast_off" }), on ? "⚡ Быстрый режим включён" : "Обычная скорость"); };
 $("toggle").onclick = () => act(() => api("/api/control", { action: S.paused ? "resume" : "pause" }), S.paused ? "Запущен" : "На паузе");
 
 $("save").onclick = () => {

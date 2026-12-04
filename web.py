@@ -127,6 +127,8 @@ def make_handler(reg, token: str):
                         sniper.set_dry_run(True)
                     elif act == "dry_off":
                         sniper.set_dry_run(False)
+                    elif act in ("fast_on", "fast_off"):
+                        sniper.set_fast(act == "fast_on")
                     elif act == "clear_dry":
                         sniper.clear_dry()
                     else:

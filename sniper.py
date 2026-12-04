@@ -124,7 +124,13 @@ LIMITS = {
     "max_buys_per_hour": (0, 100), "min_price": (0.0, 100000.0),
     "reprice_after_hours": (0.5, 720.0), "reprice_step": (0.0, 0.3), "max_loss": (0.0, 0.5),
 }
-SYNC_EVERY = 120        # seconds between sale/reprice checks
+SYNC_EVERY = 120
+# «Быстрый режим»: new lots are checked every FAST_POLL seconds, market prices
+# for recently seen models are kept warm in the background, and a buy goes out
+# without a second price lookup when the cached price is fresh enough.
+FAST_POLL = float(os.environ.get("FAST_POLL_SEC") or 2.5)
+FAST_TRUST_SEC = 45     # a cached market price younger than this is trusted for a buy
+FAST_WARM_AGE = 90      # re-fetch prices of seen models older than this in idle time        # seconds between sale/reprice checks
 MARKET_CHECK_EVERY = 600  # per collection/model, for dry-run sale simulation
 
 
@@ -158,6 +164,7 @@ class Sniper:
         self.auto_list = panel.get("auto_list", cfg.get("auto_list", True))
         self.collections = panel.get("collections", cfg.get("collections", []))
         self.paused = panel.get("paused", False)
+        self.fast = bool(panel.get("fast", False))
         self.report_hour = int(panel.get("report_hour", 21))
         self.tz_min = int(panel.get("tz_min", 0))
         self.auth_data = panel.get("auth_data") or self._static_auth()
@@ -210,7 +217,8 @@ class Sniper:
     def _save_panel(self):
         write_json(self.panel_file, {"strategy": asdict(self.s), "dry_run": self.dry_run,
                                 "auto_list": self.auto_list, "collections": self.collections,
-                                "paused": self.paused, "report_hour": self.report_hour,
+                                "paused": self.paused, "fast": self.fast,
+                                "report_hour": self.report_hour,
                                 "tz_min": self.tz_min, "auth_data": self.auth_data
                                 if self.auth_data != self._static_auth() else ""})
 
@@ -265,6 +273,12 @@ class Sniper:
             self._save_panel()
         self.notify.send("🧪 Включён пробный режим" if dry else
                          "💰 Включён БОЕВОЙ режим: бот покупает за реальные TON")
+
+    def set_fast(self, fast: bool):
+        with self.lock:
+            self.fast = fast
+            self._save_panel()
+        self.wake.set()
 
     def clear_dry(self):
         """Forget dry-run history (pretend purchases). Real positions are never touched."""
@@ -327,7 +341,7 @@ class Sniper:
             status = "paused" if self.paused and self.status == "running" else self.status
             return {
                 "status": status, "error": self.last_error, "dry_run": self.dry_run,
-                "auto_list": self.auto_list, "paused": self.paused,
+                "auto_list": self.auto_list, "paused": self.paused, "fast": self.fast,
                 "last_scan_ago": round(now - self.last_scan) if self.last_scan else None,
                 "uptime": round(now - self.started), "scans": self.scans,
                 "buys_hour": risk.buys_last_hour(now), **summ,
@@ -347,7 +361,8 @@ class Sniper:
         model = lst.model if self.s.match_by == "model" and lst.model else None
         key = (lst.name, model)
         hit = self.comps_cache.get(key)
-        if not fresh and hit and time.time() - hit[0] < self.COMPS_TTL:
+        ttl = 300 if self.fast else self.COMPS_TTL
+        if not fresh and hit and time.time() - hit[0] < ttl:
             return hit[1]
         comps = self.client.search(collections=lst.name, model=model, sort="price_asc", limit=10)
         self.comps_cache[key] = (time.time(), comps)
@@ -358,6 +373,7 @@ class Sniper:
     def scan(self):
         fresh = self.client.search(collections=self.collections or None, sort="latest",
                                    limit=20, max_price=self.s.max_price_per_gift)
+        t_seen = time.monotonic()
         own = {p["id"] for p in self.state["positions"]}
         for lst in fresh:
             if lst.id in self.seen or self.paused:
@@ -379,8 +395,10 @@ class Sniper:
                                   "number": lst.number, "price": lst.price, "ref": d.reference,
                                   "discount": d.discount, "buy": d.buy, "reason": d.reason,
                                   "url": lst.url(), "photo": lst.raw.get("photo_url")})
-            if d.buy and not self.dry_run:
-                # cached prices may be up to 2 min old: re-check the market before real money
+            key = (lst.name, lst.model if self.s.match_by == "model" and lst.model else None)
+            age = time.time() - self.comps_cache.get(key, (0, None))[0]
+            if d.buy and not self.dry_run and age >= (FAST_TRUST_SEC if self.fast else 10):
+                # cached prices may be minutes old: re-check the market before real money
                 comps = self.comparables(lst, fresh=True)
                 with self.lock:
                     risk = self._risk()
@@ -389,10 +407,22 @@ class Sniper:
                     self.log.info("перепроверка: %s уже не выгоден (%s)", lst.title()[:50], d.reason)
             if d.buy:  # network calls happen outside the lock so the panel never freezes
                 self.execute(lst, d, risk)
+                self.log.info("от обнаружения до покупки: %.1f сек", time.monotonic() - t_seen)
         with self.lock:
             self._save_state()
             self.last_scan = time.time()
             self.scans += 1
+
+    def warm_prices(self, until: float):
+        """Fast mode: in the pause between scans, refresh market prices of the
+        models seen most recently, so a new cheap lot can be bought at once."""
+        now = time.time()
+        stale = sorted((t, k) for k, (t, _) in self.comps_cache.items() if now - t > FAST_WARM_AGE)
+        for _, (name, model) in stale[:3]:
+            if time.monotonic() + 1.5 > until or self.paused or self.stopped:
+                return
+            comps = self.client.search(collections=name, model=model, sort="price_asc", limit=10)
+            self.comps_cache[(name, model)] = (time.time(), comps)
 
     def execute(self, lst, d, risk: RiskState):
         dry = self.dry_run
@@ -578,8 +608,8 @@ class Sniper:
                 self.log.warning("Portals 429, пауза %s сек", int(self.backoff))
                 self._sleep(self.backoff)
                 continue
-            except AuthExpired:
-                self.log.warning("authData истёк")
+            except AuthExpired as e:
+                self.log.warning("Portals отклонил ключ: %s", e)
                 if not self._refresh_auth():
                     with self.lock:
                         self.client, self.status = None, "no_auth"
@@ -599,7 +629,17 @@ class Sniper:
                 self._sleep(min(60, 5 * errors))
             if once:
                 return
-            self._sleep(self.poll)
+            if self.fast and self.status == "running" and self.client is not None:
+                until = time.monotonic() + FAST_POLL
+                try:
+                    self.warm_prices(until)
+                except RateLimited:
+                    pass  # the next scan hits it too and backs off properly
+                except Exception as e:
+                    self.log.warning("прогрев цен: %s", e)
+                self._sleep(max(0.2, until - time.monotonic()))
+            else:
+                self._sleep(self.poll)
 
 
 def allowed_users(cfg: dict) -> list[str]:
