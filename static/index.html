@@ -303,7 +303,8 @@ function render() {
   const pill = $("pill");
   pill.className = "pill " + st;
   pill.querySelector("span").textContent = { running: "Работает", paused: "Пауза", error: "Ошибка", no_auth: "Нет ключа" }[st] || st;
-  $("sub").textContent = `${ago(S.last_scan_ago)} · проверок: ${S.scans}`;
+  const me = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user.first_name : "";
+  $("sub").textContent = `${me ? me + " · " : ""}${ago(S.last_scan_ago)}`;
 
   const ban = $("banner");
   ban.classList.toggle("show", !!S.error && st !== "paused");

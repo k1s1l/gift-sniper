@@ -1,8 +1,9 @@
 """HTTP server for the Telegram Mini App control panel.
 
 Every /api request must carry Telegram WebApp initData (header X-Init-Data).
-It is verified with the bot token (HMAC, per Telegram docs) and only the
-owner (TG_CHAT_ID) is let in, so the panel URL alone gives no access.
+It is verified with the bot token (HMAC, per Telegram docs) and only allowed
+users (TG_CHAT_ID + ALLOWED_USERS) are let in, each to their own bot only,
+so the panel URL alone gives no access.
 """
 from __future__ import annotations
 
@@ -21,10 +22,13 @@ STATIC = Path(__file__).parent / "static"
 MAX_AGE = 24 * 3600  # initData older than this is rejected
 
 
-def verify_init_data(init_data: str, bot_token: str, owner_id: str,
+def verify_init_data(init_data: str, bot_token: str, allowed,
                      max_age: int = MAX_AGE, now: float | None = None) -> dict | None:
-    """Return the Telegram user if initData is genuine, fresh and from the owner."""
-    if not (init_data and bot_token and owner_id):
+    """Return the Telegram user if initData is genuine, fresh and from an allowed
+    user. `allowed` is one ID or a collection of IDs."""
+    allowed = {str(allowed).strip()} if isinstance(allowed, (str, int)) else {str(a) for a in allowed}
+    allowed.discard("")
+    if not (init_data and bot_token and allowed):
         return None
     data = dict(parse_qsl(init_data, keep_blank_values=True))
     got = data.pop("hash", "")
@@ -39,7 +43,7 @@ def verify_init_data(init_data: str, bot_token: str, owner_id: str,
         user = json.loads(data.get("user", "{}"))
     except ValueError:
         return None
-    return user if str(user.get("id")) == str(owner_id).strip() else None
+    return user if str(user.get("id")) in allowed else None
 
 
 def public_url() -> str:
@@ -50,9 +54,8 @@ def public_url() -> str:
     return ""
 
 
-def make_handler(sniper):
-    token = sniper.notify.token
-    owner = sniper.notify.chat_id
+def make_handler(snipers: dict, token: str):
+    allowed = set(snipers)
 
     class H(BaseHTTPRequestHandler):
         server_version = "panel"
@@ -73,14 +76,16 @@ def make_handler(sniper):
         def _json(self, code: int, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False).encode())
 
-        def _authed(self) -> bool:
-            if not (token and owner):
+        def _sniper(self):
+            """The caller's own bot, or None after sending an error."""
+            if not (token and allowed - {"local"}):
                 self._json(503, {"error": "На сервере не заданы TG_BOT_TOKEN и TG_CHAT_ID"})
-                return False
-            if not verify_init_data(self.headers.get("X-Init-Data", ""), token, owner):
-                self._json(403, {"error": "Доступ только для владельца. Откройте панель из своего бота."})
-                return False
-            return True
+                return None
+            user = verify_init_data(self.headers.get("X-Init-Data", ""), token, allowed)
+            if not user:
+                self._json(403, {"error": "Это приватный бот. Попросите владельца добавить ваш Telegram ID."})
+                return None
+            return snipers[str(user["id"])]
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -89,7 +94,7 @@ def make_handler(sniper):
             if path == "/health":
                 return self._json(200, {"ok": True})
             if path == "/api/state":
-                if self._authed():
+                if sniper := self._sniper():
                     q = dict(parse_qsl(self.path.split("?", 1)[1])) if "?" in self.path else {}
                     if q.get("tz", "").lstrip("-").isdigit():
                         sniper.set_tz(int(q["tz"]))  # viewer's UTC offset, for the daily report
@@ -99,9 +104,10 @@ def make_handler(sniper):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
-            if not path.startswith("/api/") or not self._authed():
-                if not path.startswith("/api/"):
-                    self._json(404, {"error": "not found"})
+            if not path.startswith("/api/"):
+                return self._json(404, {"error": "not found"})
+            sniper = self._sniper()
+            if not sniper:
                 return
             n = int(self.headers.get("Content-Length") or 0)
             if n > 65536:
@@ -135,35 +141,11 @@ def make_handler(sniper):
     return H
 
 
-def setup_menu_button(sniper):
-    """Set the «Панель» button. Telegram refuses it until the owner has pressed
-    Start in the bot, so keep retrying for a while instead of giving up."""
-    url = public_url()
-    if not (url and sniper.notify.token and sniper.notify.chat_id):
-        log.warning("Кнопка мини-аппа не настроена: нужен публичный домен (Generate Domain) "
-                    "и переменные TG_BOT_TOKEN / TG_CHAT_ID")
-        return
-    for attempt in range(120):
-        r = sniper.notify.api("setChatMenuButton", {
-            "chat_id": sniper.notify.chat_id,
-            "menu_button": {"type": "web_app", "text": "Панель", "web_app": {"url": url + "/"}}})
-        if r and r.get("ok"):
-            log.info("кнопка «Панель» в боте → %s", url)
-            if attempt:
-                sniper.notify.send("✅ Бот на связи. Кнопка «Панель» слева от поля ввода.")
-            return
-        desc = (r or {}).get("description", r)
-        if attempt == 0:
-            log.warning("кнопка «Панель» не установлена: %s. Откройте своего бота в Telegram и "
-                        "нажмите Start, и проверьте TG_CHAT_ID (ваш Id из @userinfobot). "
-                        "Пробую снова каждую минуту.", desc)
-        time.sleep(60)
-    log.error("кнопку «Панель» так и не удалось установить: %s", desc)
-
-
-def serve(sniper, port: int):
+def serve(snipers: dict, token: str, port: int):
     import threading
-    threading.Thread(target=setup_menu_button, args=(sniper,), daemon=True).start()
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(sniper))
-    log.info("панель слушает порт %s", port)
+    import tgbot
+    threading.Thread(target=tgbot.poll, args=(snipers, token, public_url()),
+                     daemon=True, name="tgbot").start()
+    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(snipers, token))
+    log.info("панель слушает порт %s, пользователей: %s", port, len(snipers))
     srv.serve_forever()

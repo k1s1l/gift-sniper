@@ -37,9 +37,12 @@ HERE = Path(__file__).parent
 # the spent budget, trade log and panel settings are lost on every redeploy.
 STATE_DIR = Path(os.environ.get("STATE_DIR") or HERE)
 STATE_DIR.mkdir(parents=True, exist_ok=True)
-STATE_FILE = STATE_DIR / "state.json"
-TRADES_FILE = STATE_DIR / "trades.csv"
-PANEL_FILE = STATE_DIR / "panel.json"   # settings changed from the Mini App
+USERS_DIR = STATE_DIR / "users"   # one folder per Telegram user: state, settings, trades
+
+
+class UserLog(logging.LoggerAdapter):
+    def process(self, msg, kwargs):
+        return f"[{self.extra['u']}] {msg}", kwargs
 
 
 def env_bool(name: str):
@@ -80,8 +83,9 @@ def key_problem(key: str) -> str:
 
 
 class Notifier:
-    def __init__(self, token: str = "", chat_id: str = ""):
+    def __init__(self, token: str = "", chat_id: str = "", logger=None):
         self.token, self.chat_id = token, chat_id
+        self.log = logger or log
 
     def api(self, method: str, payload: dict):
         if not self.token:
@@ -93,7 +97,7 @@ class Notifier:
             log.warning("telegram %s failed: %s", method, e)
 
     def send(self, text: str):
-        log.info(text.replace("\n", " | "))
+        self.log.info(text.replace("\n", " | "))
         if self.chat_id:
             self.api("sendMessage", {"chat_id": self.chat_id, "text": text,
                                      "disable_web_page_preview": True})
@@ -112,15 +116,6 @@ def write_json(p: Path, data):
     tmp.replace(p)
 
 
-def log_trade(row: dict):
-    new = not TRADES_FILE.exists()
-    with TRADES_FILE.open("a", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(row))
-        if new:
-            w.writeheader()
-        w.writerow(row)
-
-
 # Allowed ranges for values editable from the panel.
 LIMITS = {
     "min_discount": (0.0, 0.9), "min_profit_ton": (0.0, 1000.0), "sell_fee": (0.0, 0.5),
@@ -134,15 +129,30 @@ MARKET_CHECK_EVERY = 600  # per collection/model, for dry-run sale simulation
 
 
 class Sniper:
-    def __init__(self, cfg: dict):
+    """One trading bot for one Telegram user, with its own Portals key,
+    settings, budget and history in its own folder."""
+
+    def __init__(self, cfg: dict, user_id: str = "", data_dir: Path | None = None,
+                 static_auth: str | None = None, name: str = ""):
         self.cfg = cfg
         self.lock = threading.RLock()
         self.wake = threading.Event()
         tg = cfg.get("telegram", {})
-        self.notify = Notifier(tg.get("bot_token", ""), str(tg.get("chat_id", "")))
+        self.user = str(user_id or tg.get("chat_id", "") or "local")
+        self.name = name
+        self.log = UserLog(log, {"u": self.user})
+        self.dir = data_dir or STATE_DIR
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.state_file = self.dir / "state.json"
+        self.panel_file = self.dir / "panel.json"   # settings changed from the Mini App
+        self.trades_file = self.dir / "trades.csv"
+        self._static = (static_auth if static_auth is not None else
+                        os.environ.get("PORTALS_AUTH") or cfg.get("auth", {}).get("auth_data", ""))
+        self.notify = Notifier(tg.get("bot_token", ""),
+                               self.user if self.user != "local" else "", self.log)
         self.poll = float(cfg.get("poll_interval_sec", 5))
 
-        panel = read_json(PANEL_FILE, {})
+        panel = read_json(self.panel_file, {})
         self.s = self._make_settings({**cfg.get("strategy", {}), **panel.get("strategy", {})})
         self.dry_run = panel.get("dry_run", cfg.get("dry_run", True))
         self.auto_list = panel.get("auto_list", cfg.get("auto_list", True))
@@ -152,7 +162,7 @@ class Sniper:
         self.tz_min = int(panel.get("tz_min", 0))
         self.auth_data = panel.get("auth_data") or self._static_auth()
 
-        self.state = read_json(STATE_FILE, {})
+        self.state = read_json(self.state_file, {})
         for k, v in {"buy_times": [], "dry_buy_times": [], "seen": [], "positions": [],
                      "last_report": ""}.items():
             self.state.setdefault(k, v)
@@ -169,7 +179,7 @@ class Sniper:
         self.status = "no_auth" if problem else "running"
         self.last_error = problem
         if problem:
-            log.warning(problem)
+            self.log.warning(problem)
         self.last_scan = 0.0
         self.last_sync = 0.0
         self.market_checked: dict[tuple, float] = {}
@@ -195,7 +205,7 @@ class Sniper:
         return Settings(**{k: v for k, v in d.items() if k in names})
 
     def _save_panel(self):
-        write_json(PANEL_FILE, {"strategy": asdict(self.s), "dry_run": self.dry_run,
+        write_json(self.panel_file, {"strategy": asdict(self.s), "dry_run": self.dry_run,
                                 "auto_list": self.auto_list, "collections": self.collections,
                                 "paused": self.paused, "report_hour": self.report_hour,
                                 "tz_min": self.tz_min, "auth_data": self.auth_data
@@ -204,21 +214,29 @@ class Sniper:
     def _save_state(self):
         self.state["seen"] = self.state["seen"][-5000:]
         self.state["positions"] = self.state["positions"][-1000:]
-        write_json(STATE_FILE, self.state)
+        write_json(self.state_file, self.state)
+
+    def log_trade(self, row: dict):
+        new = not self.trades_file.exists()
+        with self.trades_file.open("a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(row))
+            if new:
+                w.writeheader()
+            w.writerow(row)
 
     # ---- auth ----
     def _static_auth(self) -> str:
-        return os.environ.get("PORTALS_AUTH") or self.cfg.get("auth", {}).get("auth_data", "")
+        return self._static
 
     def _refresh_auth(self) -> bool:
         a = self.cfg.get("auth", {})
         if a.get("api_id") and a.get("api_hash"):
             try:
-                log.info("получаю authData через Telegram-аккаунт…")
+                self.log.info("получаю authData через Telegram-аккаунт…")
                 self.set_auth(asyncio.run(fetch_auth_via_telegram(int(a["api_id"]), a["api_hash"])))
                 return True
             except Exception as e:
-                log.error("автообновление ключа не удалось: %s", e)
+                self.log.error("автообновление ключа не удалось: %s", e)
         return False
 
     # ---- control API (used by the Mini App) ----
@@ -344,7 +362,7 @@ class Sniper:
             with self.lock:
                 risk = self._risk()
                 d = evaluate(lst, comps, self.s, risk, time.time())
-                log.info("%-60s %6.2f TON  ref=%s  → %s %s", lst.title()[:60], lst.price,
+                self.log.info("%-60s %6.2f TON  ref=%s  → %s %s", lst.title()[:60], lst.price,
                          d.reference, "BUY" if d.buy else "skip", d.reason)
                 self.feed.append({"t": int(time.time()), "title": lst.title(), "name": lst.name,
                                   "number": lst.number, "price": lst.price, "ref": d.reference,
@@ -385,7 +403,7 @@ class Sniper:
                 "photo": lst.raw.get("photo_url"), "status": "holding", "listed": listed,
                 "min_sell": pf.min_sell_price(lst.price, self.s.sell_fee, self.s.max_loss),
                 "price_t": int(now), "reprices": 0, "miss": 0})
-        log_trade({"time": datetime.now().isoformat(timespec="seconds"), "event": "buy",
+        self.log_trade({"time": datetime.now().isoformat(timespec="seconds"), "event": "buy",
                    "dry_run": dry, "gift": lst.title(), "id": lst.id, "price": lst.price,
                    "reference": d.reference, "ask": d.sell_price, "profit": d.profit})
         exposure = risk.spent + lst.price
@@ -413,7 +431,7 @@ class Sniper:
                         self.client.list_for_sale(p["id"], p["sell"])
                         p["listed"], p["price_t"] = True, int(now)
                     except PortalsError as e:
-                        log.warning("не удалось выставить %s: %s", p["title"], e)
+                        self.log.warning("не удалось выставить %s: %s", p["title"], e)
 
         groups = {(p["name"], p.get("model")) for p in open_dry}
         for name, model in groups:
@@ -422,7 +440,7 @@ class Sniper:
             self.market_checked[(name, model)] = now
             actions = self.client.market_sales(name, model)
             if actions and not self.logged_sale_sample:
-                log.info("пример продажи с Portals (для отладки): %s",
+                self.log.info("пример продажи с Portals (для отладки): %s",
                          json.dumps(actions[0], ensure_ascii=False)[:500])
                 self.logged_sale_sample = True
             sales = [x for x in map(pf.parse_sale, actions) if x]
@@ -431,7 +449,7 @@ class Sniper:
             time.sleep(0.3)
 
         for p in sold:
-            log_trade({"time": datetime.now().isoformat(timespec="seconds"), "event": "sold",
+            self.log_trade({"time": datetime.now().isoformat(timespec="seconds"), "event": "sold",
                        "dry_run": p.get("dry"), "gift": p["title"], "id": p["id"],
                        "price": p["sold_price"], "reference": p.get("ref"), "ask": p["sell"],
                        "profit": p["realized"]})
@@ -459,7 +477,7 @@ class Sniper:
                 comps = self.client.search(collections=p["name"], model=p.get("model"),
                                            sort="price_asc", limit=5)
             except PortalsError as e:
-                log.warning("переоценка %s: %s", p["title"], e)
+                self.log.warning("переоценка %s: %s", p["title"], e)
                 continue
             others = [c.price for c in comps if c.id != p["id"]]
             new = pf.next_price(p["sell"], min(others) if others else None,
@@ -471,13 +489,13 @@ class Sniper:
                 try:
                     self.client.change_price(p["id"], new)
                 except PortalsError as e:
-                    log.warning("не удалось снизить цену %s: %s", p["title"], e)
+                    self.log.warning("не удалось снизить цену %s: %s", p["title"], e)
                     continue
             with self.lock:
                 old = p["sell"]
                 p.update(sell=new, price_t=int(now), reprices=p.get("reprices", 0) + 1,
                          profit=round(new * (1 - s.sell_fee) - p["buy"], 3))
-            log.info("цена снижена: %s %.2f → %.2f", p["title"], old, new)
+            self.log.info("цена снижена: %s %.2f → %.2f", p["title"], old, new)
             time.sleep(0.3)
 
     # ---- daily report ----
@@ -514,14 +532,15 @@ class Sniper:
 
     def run(self, once: bool = False):
         mode = "пробный режим (ничего не покупается)" if self.dry_run else "БОЕВОЙ РЕЖИМ"
-        self.notify.send(f"Снайпер запущен: {mode}. Коллекции: "
-                         f"{', '.join(self.collections) or 'все'}. Бюджет {self.s.budget_ton} TON.")
+        if self.client is not None:
+            self.notify.send(f"Снайпер запущен: {mode}. Коллекции: "
+                             f"{', '.join(self.collections) or 'все'}. Бюджет {self.s.budget_ton} TON.")
         errors = 0
         while True:
             try:
                 self.maybe_report()
             except Exception as e:
-                log.warning("отчёт не отправлен: %s", e)
+                self.log.warning("отчёт не отправлен: %s", e)
             if self.client is None or self.paused:
                 if once:
                     return
@@ -533,7 +552,7 @@ class Sniper:
                     self.sync()
                 errors, self.status, self.last_error = 0, "running", ""
             except AuthExpired:
-                log.warning("authData истёк")
+                self.log.warning("authData истёк")
                 if not self._refresh_auth():
                     with self.lock:
                         self.client, self.status = None, "no_auth"
@@ -543,13 +562,45 @@ class Sniper:
             except Exception as e:
                 errors += 1
                 self.status, self.last_error = "error", str(e)[:300]
-                log.error("ошибка: %s", e)
+                self.log.error("ошибка: %s", e)
                 if errors == 10:
                     self.notify.send(f"⚠️ 10 ошибок подряд, продолжаю пробовать: {e}")
                 self._sleep(min(60, 5 * errors))
             if once:
                 return
             self._sleep(self.poll)
+
+
+def allowed_users(cfg: dict) -> list[str]:
+    """Owner (TG_CHAT_ID) first, then ALLOWED_USERS (comma-separated Telegram IDs)."""
+    owner = str(cfg.get("telegram", {}).get("chat_id", "")).strip()
+    extra = [x.strip() for x in os.environ.get("ALLOWED_USERS", "").replace(";", ",").split(",")]
+    out = []
+    for u in [owner, *extra]:
+        if u and u.lstrip("-").isdigit() and u not in out:
+            out.append(u)
+    return out
+
+
+def migrate_single_user(owner: str):
+    """Older versions kept the owner's files directly in STATE_DIR."""
+    dest = USERS_DIR / owner
+    olds = [STATE_DIR / n for n in ("state.json", "panel.json", "trades.csv")]
+    if owner and any(f.exists() for f in olds) and not dest.exists():
+        dest.mkdir(parents=True)
+        for f in olds:
+            if f.exists():
+                f.replace(dest / f.name)
+        log.info("данные владельца перенесены в %s", dest)
+
+
+def build_snipers(cfg: dict) -> dict[str, Sniper]:
+    users = allowed_users(cfg)
+    if not users:
+        return {"local": Sniper(cfg)}
+    migrate_single_user(users[0])
+    return {u: Sniper(cfg, u, USERS_DIR / u, static_auth=None if i == 0 else "")
+            for i, u in enumerate(users)}
 
 
 def main():
@@ -559,17 +610,20 @@ def main():
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                         datefmt="%H:%M:%S", stream=sys.stdout)
-    sniper = Sniper(load_config(args.config))
+    cfg = load_config(args.config)
+    snipers = build_snipers(cfg)
+    first = next(iter(snipers.values()))
     if args.once:
-        if sniper.client is None:
-            sys.exit(sniper.last_error)
-        return sniper.run(once=True)
+        if first.client is None:
+            sys.exit(first.last_error)
+        return first.run(once=True)
     if os.environ.get("PORT"):
         import web
-        threading.Thread(target=sniper.run, daemon=True, name="sniper").start()
-        web.serve(sniper, int(os.environ["PORT"]))
+        for sn in snipers.values():
+            threading.Thread(target=sn.run, daemon=True, name=f"sniper-{sn.user}").start()
+        web.serve(snipers, cfg.get("telegram", {}).get("bot_token", ""), int(os.environ["PORT"]))
     else:
-        sniper.run()
+        first.run()
 
 
 if __name__ == "__main__":

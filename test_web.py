@@ -45,5 +45,13 @@ class T(unittest.TestCase):
         self.assertIsNone(verify_init_data("", TOKEN, "42"))
 
 
+
+class MultiUser(unittest.TestCase):
+    def test_any_allowed_user(self):
+        self.assertEqual(verify_init_data(make_init(7), TOKEN, {"42", "7"}, now=1_000_100)["id"], 7)
+        self.assertIsNone(verify_init_data(make_init(8), TOKEN, {"42", "7"}, now=1_000_100))
+        self.assertIsNone(verify_init_data(make_init(42), TOKEN, set(), now=1_000_100))
+
+
 if __name__ == "__main__":
     unittest.main()
