@@ -90,6 +90,9 @@ def make_handler(sniper):
                 return self._json(200, {"ok": True})
             if path == "/api/state":
                 if self._authed():
+                    q = dict(parse_qsl(self.path.split("?", 1)[1])) if "?" in self.path else {}
+                    if q.get("tz", "").lstrip("-").isdigit():
+                        sniper.set_tz(int(q["tz"]))  # viewer's UTC offset, for the daily report
                     self._json(200, sniper.snapshot())
                 return
             self._json(404, {"error": "not found"})
@@ -115,8 +118,8 @@ def make_handler(sniper):
                         sniper.set_dry_run(True)
                     elif act == "dry_off":
                         sniper.set_dry_run(False)
-                    elif act == "reset_budget":
-                        sniper.reset_budget()
+                    elif act == "clear_dry":
+                        sniper.clear_dry()
                     else:
                         raise ValueError("неизвестное действие")
                 elif path == "/api/settings":

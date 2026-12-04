@@ -115,6 +115,32 @@ class PortalsClient:
     def balance(self) -> dict:
         return self._req("GET", "users/wallets/") or {}
 
+    def owned_ids(self, max_pages: int = 25) -> set[str]:
+        """IDs of all gifts on my Portals account (listed and unlisted).
+        Raises on an unexpected response so a glitch never looks like 'all sold'."""
+        ids: set[str] = set()
+        for status in ("listed", "unlisted"):
+            for page in range(max_pages):
+                data = self._req("GET", f"nfts/owned?offset={page * 20}&limit=20&status={status}")
+                if not isinstance(data, dict) or not isinstance(data.get("nfts"), list):
+                    raise PortalsError(0, f"неожиданный ответ nfts/owned: {str(data)[:200]}")
+                ids.update(n["id"] for n in data["nfts"] if isinstance(n, dict) and "id" in n)
+                if len(data["nfts"]) < 20:
+                    break
+        return ids
+
+    def market_sales(self, collection: str, model: str | None = None, limit: int = 20) -> list[dict]:
+        """Recent completed purchases on the market for a collection/model."""
+        q = (f"market/actions/?offset=0&limit={limit}&sort_by=listed_at+desc&action_types=buy"
+             f"&filter_by_collections={_list_param(collection)}")
+        if model:
+            q += f"&filter_by_models={_list_param(model)}"
+        data = self._req("GET", q) or {}
+        return data.get("actions") or [] if isinstance(data, dict) else []
+
+    def change_price(self, nft_id: str, price: float):
+        return self._req("POST", f"nfts/{nft_id}/list", json={"price": f"{price:.2f}"})
+
     # ---- write ----
     def buy(self, listing: Listing):
         # The exact current price is sent: if the seller changed it, the buy fails.

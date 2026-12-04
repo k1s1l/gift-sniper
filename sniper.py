@@ -1,7 +1,8 @@
 """Telegram gift sniper for Portals Marketplace.
 
 Watches new listings, buys gifts priced well below comparable listings,
-and (optionally) relists them slightly under the market. When PORT is set
+lists them slightly under the market, lowers the price of gifts that
+don't sell, and tracks sales so the budget is reused. When PORT is set
 (Railway) it also serves the Telegram Mini App control panel (web.py).
 
     python sniper.py              # bot + panel (if PORT is set)
@@ -21,12 +22,13 @@ import time
 import tomllib
 from collections import deque
 from dataclasses import asdict, fields
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from curl_cffi import requests
 
 from portals import AuthExpired, PortalsClient, PortalsError, fetch_auth_via_telegram
+import portfolio as pf
 from strategy import RiskState, Settings, evaluate
 
 log = logging.getLogger("sniper")
@@ -125,7 +127,10 @@ LIMITS = {
     "undercut": (0.0, 0.5), "min_comparables": (1, 20), "reference_rank": (1, 5),
     "max_price_per_gift": (0.1, 100000.0), "budget_ton": (0.0, 1000000.0),
     "max_buys_per_hour": (0, 100), "min_price": (0.0, 100000.0),
+    "reprice_after_hours": (0.5, 720.0), "reprice_step": (0.0, 0.3), "max_loss": (0.0, 0.5),
 }
+SYNC_EVERY = 120        # seconds between sale/reprice checks
+MARKET_CHECK_EVERY = 600  # per collection/model, for dry-run sale simulation
 
 
 class Sniper:
@@ -143,12 +148,20 @@ class Sniper:
         self.auto_list = panel.get("auto_list", cfg.get("auto_list", True))
         self.collections = panel.get("collections", cfg.get("collections", []))
         self.paused = panel.get("paused", False)
+        self.report_hour = int(panel.get("report_hour", 21))
+        self.tz_min = int(panel.get("tz_min", 0))
         self.auth_data = panel.get("auth_data") or self._static_auth()
 
         self.state = read_json(STATE_FILE, {})
-        for k, v in {"spent": 0.0, "buy_times": [], "dry_spent": 0.0, "dry_buy_times": [],
-                     "seen": [], "positions": []}.items():
+        for k, v in {"buy_times": [], "dry_buy_times": [], "seen": [], "positions": [],
+                     "last_report": ""}.items():
             self.state.setdefault(k, v)
+        for pos in self.state["positions"]:  # positions from older versions
+            pos.setdefault("status", "holding")
+            pos.setdefault("price_t", pos.get("t", 0))
+            pos.setdefault("listed", bool(pos.get("list")) or bool(pos.get("dry")))
+            pos.setdefault("min_sell", pf.min_sell_price(pos["buy"], self.s.sell_fee, self.s.max_loss))
+            pos.setdefault("reprices", 0)
         self.seen = set(self.state["seen"])
 
         problem = key_problem(self.auth_data)
@@ -158,22 +171,22 @@ class Sniper:
         if problem:
             log.warning(problem)
         self.last_scan = 0.0
+        self.last_sync = 0.0
+        self.market_checked: dict[tuple, float] = {}
+        self.logged_sale_sample = False
         self.scans = 0
         self.started = time.time()
         self.feed: deque[dict] = deque(maxlen=60)
 
-    # Dry-run "purchases" use their own budget counters, so switching to live
+    # ---- risk: budget = money currently tied up in unsold gifts ----
+    # Dry-run and live positions are counted separately, so switching to live
     # mode starts with the real budget untouched.
-    def _rk(self) -> tuple[str, str]:
-        return ("dry_spent", "dry_buy_times") if self.dry_run else ("spent", "buy_times")
+    def _tk(self) -> str:
+        return "dry_buy_times" if self.dry_run else "buy_times"
 
     def _risk(self) -> RiskState:
-        sk, tk = self._rk()
-        return RiskState(self.state[sk], self.state[tk])
-
-    def _store_risk(self, risk: RiskState):
-        sk, tk = self._rk()
-        self.state[sk], self.state[tk] = risk.spent, risk.buy_times[-50:]
+        exposure = pf.summary(self.state["positions"], self.dry_run)["exposure"]
+        return RiskState(exposure, self.state[self._tk()])
 
     # ---- settings / persistence ----
     @staticmethod
@@ -184,11 +197,13 @@ class Sniper:
     def _save_panel(self):
         write_json(PANEL_FILE, {"strategy": asdict(self.s), "dry_run": self.dry_run,
                                 "auto_list": self.auto_list, "collections": self.collections,
-                                "paused": self.paused, "auth_data": self.auth_data
+                                "paused": self.paused, "report_hour": self.report_hour,
+                                "tz_min": self.tz_min, "auth_data": self.auth_data
                                 if self.auth_data != self._static_auth() else ""})
 
     def _save_state(self):
         self.state["seen"] = self.state["seen"][-5000:]
+        self.state["positions"] = self.state["positions"][-1000:]
         write_json(STATE_FILE, self.state)
 
     # ---- auth ----
@@ -230,10 +245,18 @@ class Sniper:
         self.notify.send("🧪 Включён пробный режим" if dry else
                          "💰 Включён БОЕВОЙ режим: бот покупает за реальные TON")
 
-    def reset_budget(self):
+    def clear_dry(self):
+        """Forget dry-run history (pretend purchases). Real positions are never touched."""
         with self.lock:
-            self._store_risk(RiskState())
+            self.state["positions"] = [p for p in self.state["positions"] if not p.get("dry")]
+            self.state["dry_buy_times"] = []
             self._save_state()
+
+    def set_tz(self, tz_min: int):
+        if -720 <= tz_min <= 840 and tz_min != self.tz_min:
+            with self.lock:
+                self.tz_min = tz_min
+                self._save_panel()
 
     def update_settings(self, patch: dict):
         """Validate and apply settings from the panel. Raises ValueError."""
@@ -252,7 +275,7 @@ class Sniper:
                     v = type(lo)(v)
                 except (TypeError, ValueError):
                     raise ValueError(f"{k}: нужно число")
-                if not lo <= v <= hi:
+                if v != v or not lo <= v <= hi:
                     raise ValueError(f"{k}: допустимо от {lo} до {hi}")
                 cur[k] = v
             if "collections" in patch:
@@ -262,32 +285,41 @@ class Sniper:
                 self.collections = [c.strip() for c in cols if c.strip()][:50]
             if "auto_list" in patch:
                 self.auto_list = bool(patch["auto_list"])
-            self.s = self._make_settings(cur)
+            if "report_hour" in patch:
+                h = patch["report_hour"]
+                if not isinstance(h, int) or not -1 <= h <= 23:
+                    raise ValueError("report_hour: от 0 до 23, или -1 чтобы выключить")
+                self.report_hour = h
+            new = self._make_settings(cur)
+            if new.sell_fee != self.s.sell_fee or new.max_loss != self.s.max_loss:
+                for p in self.state["positions"]:
+                    if pf.is_open(p):
+                        p["min_sell"] = pf.min_sell_price(p["buy"], new.sell_fee, new.max_loss)
+            self.s = new
             self._save_panel()
 
     def snapshot(self) -> dict:
         with self.lock:
             now = time.time()
             risk = self._risk()
-            pos = self.state["positions"]
-            mine = [p for p in pos if bool(p.get("dry")) == self.dry_run]
+            summ = pf.summary(self.state["positions"], self.dry_run)
             status = "paused" if self.paused and self.status == "running" else self.status
             return {
                 "status": status, "error": self.last_error, "dry_run": self.dry_run,
                 "auto_list": self.auto_list, "paused": self.paused,
                 "last_scan_ago": round(now - self.last_scan) if self.last_scan else None,
                 "uptime": round(now - self.started), "scans": self.scans,
-                "spent": round(risk.spent, 2), "buys_hour": risk.buys_last_hour(now),
-                "bought": len(mine),
-                "expected_profit": round(sum(p.get("profit") or 0 for p in mine), 2),
+                "buys_hour": risk.buys_last_hour(now), **summ,
+                "budget_free": round(max(0.0, self.s.budget_ton - summ["exposure"]), 2),
                 "strategy": asdict(self.s), "collections": self.collections,
+                "report_hour": self.report_hour,
                 "auth_set": bool(self.auth_data) and not key_problem(self.auth_data),
                 "auth_hint": ("…" + self.auth_data[-6:]) if self.auth_data else "",
                 "feed": list(self.feed)[::-1],
-                "positions": pos[::-1][:100],
+                "positions": self.state["positions"][::-1][:300],
             }
 
-    # ---- core ----
+    # ---- buying ----
     def comparables(self, lst):
         if self.s.match_by == "model" and lst.model:
             return self.client.search(collections=lst.name, model=lst.model,
@@ -297,11 +329,14 @@ class Sniper:
     def scan(self):
         fresh = self.client.search(collections=self.collections or None, sort="latest",
                                    limit=20, max_price=self.s.max_price_per_gift)
+        own = {p["id"] for p in self.state["positions"]}
         for lst in fresh:
             if lst.id in self.seen or self.paused:
                 continue
             self.seen.add(lst.id)
             self.state["seen"].append(lst.id)
+            if lst.id in own:  # our own relisted gift
+                continue
             if lst.price > self.s.max_price_per_gift or lst.price < self.s.min_price:
                 continue
             time.sleep(0.3)  # be gentle with the API
@@ -315,9 +350,8 @@ class Sniper:
                                   "number": lst.number, "price": lst.price, "ref": d.reference,
                                   "discount": d.discount, "buy": d.buy, "reason": d.reason,
                                   "url": lst.url(), "photo": lst.raw.get("photo_url")})
-                if d.buy:
-                    self.execute(lst, d, risk)
-                self._store_risk(risk)
+            if d.buy:  # network calls happen outside the lock so the panel never freezes
+                self.execute(lst, d, risk)
         with self.lock:
             self._save_state()
             self.last_scan = time.time()
@@ -332,30 +366,148 @@ class Sniper:
             except PortalsError as e:
                 self.notify.send(f"❌ Не удалось купить {lst.title()}: {e}")
                 return
-        risk.spent += lst.price
-        risk.buy_times.append(time.time())
-        listed = None
+        now = time.time()
+        listed = dry  # in dry run the gift is "listed" right away
         if self.auto_list and not dry:
             time.sleep(2)
             try:
                 self.client.list_for_sale(lst.id, d.sell_price)
-                listed = d.sell_price
+                listed = True
             except PortalsError as e:
-                self.notify.send(f"⚠️ Куплено, но не выставлено: {e}. Выставьте вручную.")
-        self.state["positions"].append({
-            "t": int(time.time()), "id": lst.id, "title": lst.title(), "name": lst.name,
-            "number": lst.number, "model": lst.model, "buy": lst.price, "ref": d.reference,
-            "sell": d.sell_price, "list": listed, "profit": d.profit, "dry": dry,
-            "url": lst.url(), "photo": lst.raw.get("photo_url")})
-        log_trade({"time": datetime.now().isoformat(timespec="seconds"),
-                   "dry_run": dry, "gift": lst.title(), "id": lst.id,
-                   "buy_price": lst.price, "reference": d.reference,
-                   "sell_price": d.sell_price, "expected_profit": d.profit})
+                self.notify.send(f"⚠️ Куплено, но не выставлено: {e}. Попробую ещё раз позже.")
+        with self.lock:
+            risk.buy_times.append(now)
+            self.state[self._tk()] = risk.buy_times[-50:]
+            self.state["positions"].append({
+                "t": int(now), "id": lst.id, "title": lst.title(), "name": lst.name,
+                "number": lst.number, "model": lst.model, "buy": lst.price, "ref": d.reference,
+                "sell": d.sell_price, "profit": d.profit, "dry": dry, "url": lst.url(),
+                "photo": lst.raw.get("photo_url"), "status": "holding", "listed": listed,
+                "min_sell": pf.min_sell_price(lst.price, self.s.sell_fee, self.s.max_loss),
+                "price_t": int(now), "reprices": 0, "miss": 0})
+        log_trade({"time": datetime.now().isoformat(timespec="seconds"), "event": "buy",
+                   "dry_run": dry, "gift": lst.title(), "id": lst.id, "price": lst.price,
+                   "reference": d.reference, "ask": d.sell_price, "profit": d.profit})
+        exposure = risk.spent + lst.price
         self.notify.send(
             f"{tag}🎁 Куплен {lst.title()}\nЦена: {lst.price} TON (рынок ≈ {d.reference})\n"
             f"Продажа: {d.sell_price} TON → прибыль ≈ {d.profit} TON\n"
-            f"Потрачено: {risk.spent:.2f}/{self.s.budget_ton} TON\n{lst.url()}")
+            f"В подарках: {exposure:.2f}/{self.s.budget_ton} TON\n{lst.url()}")
 
+    # ---- selling: detect sales, (re)list, lower stale prices ----
+    def sync(self):
+        now = time.time()
+        fee = self.s.sell_fee
+        positions = self.state["positions"]
+        open_live = [p for p in positions if not p.get("dry") and pf.is_open(p)]
+        open_dry = [p for p in positions if p.get("dry") and pf.is_open(p)]
+        sold: list[dict] = []
+
+        if open_live:
+            owned = self.client.owned_ids()
+            with self.lock:
+                sold += pf.apply_owned(positions, owned, fee, now)
+            for p in open_live:
+                if pf.is_open(p) and not p.get("listed") and p["id"] in owned and self.auto_list:
+                    try:
+                        self.client.list_for_sale(p["id"], p["sell"])
+                        p["listed"], p["price_t"] = True, int(now)
+                    except PortalsError as e:
+                        log.warning("не удалось выставить %s: %s", p["title"], e)
+
+        groups = {(p["name"], p.get("model")) for p in open_dry}
+        for name, model in groups:
+            if now - self.market_checked.get((name, model), 0) < MARKET_CHECK_EVERY:
+                continue
+            self.market_checked[(name, model)] = now
+            actions = self.client.market_sales(name, model)
+            if actions and not self.logged_sale_sample:
+                log.info("пример продажи с Portals (для отладки): %s",
+                         json.dumps(actions[0], ensure_ascii=False)[:500])
+                self.logged_sale_sample = True
+            sales = [x for x in map(pf.parse_sale, actions) if x]
+            with self.lock:
+                sold += pf.simulate_dry_sales(positions, sales, name, model, fee, now)
+            time.sleep(0.3)
+
+        for p in sold:
+            log_trade({"time": datetime.now().isoformat(timespec="seconds"), "event": "sold",
+                       "dry_run": p.get("dry"), "gift": p["title"], "id": p["id"],
+                       "price": p["sold_price"], "reference": p.get("ref"), "ask": p["sell"],
+                       "profit": p["realized"]})
+            hours = (p["sold_t"] - p["t"]) / 3600
+            self.notify.send(
+                f"{'[ПРОБНЫЙ] ' if p.get('dry') else ''}✅ Продан {p['title']}\n"
+                f"{p['buy']} → {p['sold_price']} TON, прибыль {p['realized']:+.2f} TON "
+                f"(за {hours:.1f} ч)")
+
+        self.reprice(now)
+        with self.lock:
+            self._save_state()
+        self.last_sync = now
+
+    def reprice(self, now: float):
+        s = self.s
+        for p in list(self.state["positions"]):
+            if not pf.is_open(p) or not p.get("listed") or s.reprice_step <= 0:
+                continue
+            if now - p.get("price_t", p["t"]) < s.reprice_after_hours * 3600:
+                continue
+            if p["sell"] <= p["min_sell"]:
+                continue
+            try:
+                comps = self.client.search(collections=p["name"], model=p.get("model"),
+                                           sort="price_asc", limit=5)
+            except PortalsError as e:
+                log.warning("переоценка %s: %s", p["title"], e)
+                continue
+            others = [c.price for c in comps if c.id != p["id"]]
+            new = pf.next_price(p["sell"], min(others) if others else None,
+                                p["min_sell"], s.reprice_step, s.undercut)
+            if new >= p["sell"] - 0.009:
+                p["price_t"] = int(now)  # nothing to lower now; check again later
+                continue
+            if not p.get("dry"):
+                try:
+                    self.client.change_price(p["id"], new)
+                except PortalsError as e:
+                    log.warning("не удалось снизить цену %s: %s", p["title"], e)
+                    continue
+            with self.lock:
+                old = p["sell"]
+                p.update(sell=new, price_t=int(now), reprices=p.get("reprices", 0) + 1,
+                         profit=round(new * (1 - s.sell_fee) - p["buy"], 3))
+            log.info("цена снижена: %s %.2f → %.2f", p["title"], old, new)
+            time.sleep(0.3)
+
+    # ---- daily report ----
+    def maybe_report(self):
+        if self.report_hour < 0:
+            return
+        local = datetime.now(timezone.utc) + timedelta(minutes=self.tz_min)
+        today = local.strftime("%Y-%m-%d")
+        if local.hour != self.report_hour or self.state.get("last_report") == today:
+            return
+        self.state["last_report"] = today
+        day_ago = time.time() - 86400
+        lines = []
+        for dry in (False, True):
+            mine = [p for p in self.state["positions"] if bool(p.get("dry")) == dry]
+            if not mine:
+                continue
+            bought = [p for p in mine if p["t"] >= day_ago]
+            sold = [p for p in mine if not pf.is_open(p) and p.get("sold_t", 0) >= day_ago]
+            summ = pf.summary(self.state["positions"], dry)
+            lines.append(
+                f"{'🧪 Пробный режим' if dry else '💰 Боевой режим'}\n"
+                f"За сутки: куплено {len(bought)}, продано {len(sold)}, "
+                f"прибыль {sum(p['realized'] for p in sold):+.2f} TON\n"
+                f"Всего заработано: {summ['realized_profit']:+.2f} TON\n"
+                f"Сейчас в подарках: {summ['exposure']:.2f} TON ({summ['holding']} шт.)")
+        if lines:
+            self.notify.send("📊 Отчёт за сутки\n\n" + "\n\n".join(lines))
+
+    # ---- main loop ----
     def _sleep(self, sec: float):
         self.wake.wait(sec)
         self.wake.clear()
@@ -366,6 +518,10 @@ class Sniper:
                          f"{', '.join(self.collections) or 'все'}. Бюджет {self.s.budget_ton} TON.")
         errors = 0
         while True:
+            try:
+                self.maybe_report()
+            except Exception as e:
+                log.warning("отчёт не отправлен: %s", e)
             if self.client is None or self.paused:
                 if once:
                     return
@@ -373,6 +529,8 @@ class Sniper:
                 continue
             try:
                 self.scan()
+                if once or time.time() - self.last_sync >= SYNC_EVERY:
+                    self.sync()
                 errors, self.status, self.last_error = 0, "running", ""
             except AuthExpired:
                 log.warning("authData истёк")

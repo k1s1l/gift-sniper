@@ -19,6 +19,10 @@ class Settings:
     budget_ton: float = 60.0
     max_buys_per_hour: int = 3
     min_price: float = 0.0
+    # selling / repricing
+    reprice_after_hours: float = 12.0  # lower the ask if not sold within this time
+    reprice_step: float = 0.03         # by 3% each time
+    max_loss: float = 0.0              # 0 = never sell below break-even; 0.1 = accept −10%
 
 
 @dataclass
@@ -63,7 +67,7 @@ def evaluate(listing: Listing, comparables: list[Listing], s: Settings,
     elif profit < s.min_profit_ton:
         d.reason = f"прибыль {profit} < {s.min_profit_ton} TON"
     elif risk.spent + p > s.budget_ton:
-        d.reason = f"превышен бюджет ({risk.spent:.2f} + {p} > {s.budget_ton})"
+        d.reason = f"не хватает бюджета: в подарках {risk.spent:.2f}, лимит {s.budget_ton}"
     elif risk.buys_last_hour(now) >= s.max_buys_per_hour:
         d.reason = "лимит покупок в час"
     else:
