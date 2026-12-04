@@ -63,7 +63,8 @@ def evaluate(listing: Listing, comparables: list[Listing], s: Settings,
     d = Decision(False, "", reference, sell_price, profit, round(discount, 3))
 
     if discount < s.min_discount:
-        d.reason = f"скидка {discount:.0%} < {s.min_discount:.0%}"
+        d.reason = (f"дороже рынка на {-discount:.0%}" if discount < 0 else
+                    f"скидка {discount:.0%}, нужно от {s.min_discount:.0%}")
     elif profit < s.min_profit_ton:
         d.reason = f"прибыль {profit} < {s.min_profit_ton} TON"
     elif risk.spent + p > s.budget_ton:
