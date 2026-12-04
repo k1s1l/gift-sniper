@@ -11,7 +11,15 @@ from urllib.parse import quote_plus
 
 from curl_cffi import requests
 
-API_URL = "https://portals-market.com/api/"
+import os
+from urllib.parse import urlsplit
+
+# Portals has changed its domain before. Set PORTALS_API_URL to the address the
+# official Portals mini app uses now (DevTools → Network → Request URL), e.g.
+# https://example.com/api/ — only take it from the official @portals app.
+API_URL = (os.environ.get("PORTALS_API_URL") or "https://portals-market.com/api/").rstrip("/") + "/"
+_parts = urlsplit(API_URL)
+SITE = f"{_parts.scheme}://{_parts.netloc}"
 
 
 class PortalsError(Exception):
@@ -85,8 +93,8 @@ class PortalsClient:
         self.headers = {
             "Authorization": auth_data,
             "Accept": "application/json, text/plain, */*",
-            "Origin": "https://portals-market.com",
-            "Referer": "https://portals-market.com/",
+            "Origin": SITE,
+            "Referer": SITE + "/",
         }
 
     def _req(self, method: str, path: str, **kw):

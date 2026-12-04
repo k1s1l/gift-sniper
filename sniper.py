@@ -562,7 +562,11 @@ class Sniper:
                                      "Вставьте новый ключ в панели (мини-апп).")
             except Exception as e:
                 errors += 1
-                self.status, self.last_error = "error", str(e)[:300]
+                msg = str(e)
+                if "resolve host" in msg or "Could not resolve" in msg:
+                    msg = ("Не найден сервер Portals: адрес API изменился. Владельцу нужно указать "
+                           "актуальный адрес в переменной PORTALS_API_URL на Railway. " + msg[:120])
+                self.status, self.last_error = "error", msg[:300]
                 self.log.error("ошибка: %s", e)
                 if errors == 10:
                     self.notify.send(f"⚠️ 10 ошибок подряд, продолжаю пробовать: {e}")
