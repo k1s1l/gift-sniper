@@ -14,10 +14,11 @@ from curl_cffi import requests
 import os
 from urllib.parse import urlsplit
 
-# Portals has changed its domain before. Set PORTALS_API_URL to the address the
+# Portals has changed its domain before (portals-market.com → portal-market.com
+# in late 2026). Set PORTALS_API_URL to the address the
 # official Portals mini app uses now (DevTools → Network → Request URL), e.g.
 # https://example.com/api/ — only take it from the official @portals app.
-API_URL = (os.environ.get("PORTALS_API_URL") or "https://portals-market.com/api/").rstrip("/") + "/"
+API_URL = (os.environ.get("PORTALS_API_URL") or "https://portal-market.com/api/").rstrip("/") + "/"
 _parts = urlsplit(API_URL)
 SITE = f"{_parts.scheme}://{_parts.netloc}"
 
@@ -77,6 +78,8 @@ class Listing:
         return f"{self.name} #{self.number} ({self.model} / {self.backdrop} / {self.symbol})"
 
     def url(self) -> str:
+        if self.raw.get("tg_id"):  # e.g. "LunarSnake-181300", given by Portals
+            return f"https://t.me/nft/{self.raw['tg_id']}"
         slug = self.name.replace(" ", "").replace("'", "").replace("-", "")
         return f"https://t.me/nft/{slug}-{self.number}"
 
