@@ -185,6 +185,7 @@ class Sniper:
         self.market_checked: dict[tuple, float] = {}
         self.logged_sale_sample = False
         self.scans = 0
+        self.stopped = False  # set when the owner removes this user
         self.started = time.time()
         self.feed: deque[dict] = deque(maxlen=60)
 
@@ -536,7 +537,7 @@ class Sniper:
             self.notify.send(f"Снайпер запущен: {mode}. Коллекции: "
                              f"{', '.join(self.collections) or 'все'}. Бюджет {self.s.budget_ton} TON.")
         errors = 0
-        while True:
+        while not self.stopped:
             try:
                 self.maybe_report()
             except Exception as e:
@@ -594,13 +595,110 @@ def migrate_single_user(owner: str):
         log.info("данные владельца перенесены в %s", dest)
 
 
-def build_snipers(cfg: dict) -> dict[str, Sniper]:
-    users = allowed_users(cfg)
-    if not users:
-        return {"local": Sniper(cfg)}
-    migrate_single_user(users[0])
-    return {u: Sniper(cfg, u, USERS_DIR / u, static_auth=None if i == 0 else "")
-            for i, u in enumerate(users)}
+class Registry:
+    """Who may use the bot and their running Sniper instances.
+
+    Access = owner (TG_CHAT_ID) + ALLOWED_USERS + people the owner approved with
+    the ✅ button in Telegram (kept in STATE_DIR/access.json)."""
+
+    DENY_COOLDOWN = 24 * 3600
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.lock = threading.RLock()
+        self.file = STATE_DIR / "access.json"
+        self.access = read_json(self.file, {})
+        for k in ("approved", "pending", "denied"):
+            self.access.setdefault(k, {})
+        base = allowed_users(cfg)
+        self.owner = base[0] if base else ""
+        self.static = set(base)
+        self.snipers: dict[str, Sniper] = {}
+        self.threads = False
+        if not base:
+            self.snipers["local"] = Sniper(cfg)
+            return
+        migrate_single_user(self.owner)
+        for u in [*base, *self.access["approved"]]:
+            self._add(u, self.access["approved"].get(u, {}).get("name", ""))
+
+    def _save(self):
+        write_json(self.file, self.access)
+
+    def _add(self, uid: str, name: str = "") -> Sniper:
+        if uid not in self.snipers:
+            sn = Sniper(self.cfg, uid, USERS_DIR / uid, name=name,
+                        static_auth=None if uid == self.owner else "")
+            self.snipers[uid] = sn
+            if self.threads:
+                threading.Thread(target=sn.run, daemon=True, name=f"sniper-{uid}").start()
+        return self.snipers[uid]
+
+    def start_all(self):
+        self.threads = True
+        for sn in list(self.snipers.values()):
+            threading.Thread(target=sn.run, daemon=True, name=f"sniper-{sn.user}").start()
+
+    def get(self, uid) -> Sniper | None:
+        return self.snipers.get(str(uid))
+
+    # ---- access requests ----
+    def request(self, uid: str, name: str, username: str = "") -> str:
+        """'allowed' | 'new' (owner must be asked) | 'pending' | 'denied'."""
+        with self.lock:
+            if uid in self.snipers:
+                return "allowed"
+            if uid in self.access["pending"]:
+                return "pending"
+            if time.time() - self.access["denied"].get(uid, 0) < self.DENY_COOLDOWN:
+                return "denied"
+            self.access["denied"].pop(uid, None)
+            self.access["pending"][uid] = {"name": name, "username": username, "t": int(time.time())}
+            self._save()
+            return "new"
+
+    def approve(self, uid: str) -> Sniper | None:
+        with self.lock:
+            info = self.access["pending"].pop(uid, None)
+            if info is None and uid not in self.access["approved"]:
+                return None
+            info = info or self.access["approved"][uid]
+            self.access["approved"][uid] = {"name": info.get("name", ""),
+                                            "username": info.get("username", "")}
+            self.access["denied"].pop(uid, None)
+            self._save()
+            return self._add(uid, info.get("name", ""))
+
+    def deny(self, uid: str) -> dict | None:
+        with self.lock:
+            info = self.access["pending"].pop(uid, None)
+            if info is not None:
+                self.access["denied"][uid] = int(time.time())
+                self._save()
+            return info
+
+    def remove(self, uid: str) -> bool:
+        """Take access away from an approved user. Their data folder is kept."""
+        with self.lock:
+            if uid in self.static or uid not in self.access["approved"]:
+                return False
+            self.access["approved"].pop(uid)
+            self._save()
+            sn = self.snipers.pop(uid, None)
+            if sn:
+                sn.stopped = True
+                sn.wake.set()
+            return True
+
+    def users(self) -> list[dict]:
+        out = []
+        for uid, sn in self.snipers.items():
+            info = self.access["approved"].get(uid, {})
+            out.append({"id": uid, "name": sn.name or info.get("name", ""),
+                        "username": info.get("username", ""), "owner": uid == self.owner,
+                        "fixed": uid in self.static, "has_key": sn.client is not None,
+                        "dry_run": sn.dry_run})
+        return out
 
 
 def main():
@@ -611,17 +709,16 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
                         datefmt="%H:%M:%S", stream=sys.stdout)
     cfg = load_config(args.config)
-    snipers = build_snipers(cfg)
-    first = next(iter(snipers.values()))
+    reg = Registry(cfg)
+    first = next(iter(reg.snipers.values()))
     if args.once:
         if first.client is None:
             sys.exit(first.last_error)
         return first.run(once=True)
     if os.environ.get("PORT"):
         import web
-        for sn in snipers.values():
-            threading.Thread(target=sn.run, daemon=True, name=f"sniper-{sn.user}").start()
-        web.serve(snipers, cfg.get("telegram", {}).get("bot_token", ""), int(os.environ["PORT"]))
+        reg.start_all()
+        web.serve(reg, cfg.get("telegram", {}).get("bot_token", ""), int(os.environ["PORT"]))
     else:
         first.run()
 

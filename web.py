@@ -54,8 +54,7 @@ def public_url() -> str:
     return ""
 
 
-def make_handler(snipers: dict, token: str):
-    allowed = set(snipers)
+def make_handler(reg, token: str):
 
     class H(BaseHTTPRequestHandler):
         server_version = "panel"
@@ -78,6 +77,7 @@ def make_handler(snipers: dict, token: str):
 
         def _sniper(self):
             """The caller's own bot, or None after sending an error."""
+            allowed = set(reg.snipers)  # read live: people can be approved while running
             if not (token and allowed - {"local"}):
                 self._json(503, {"error": "На сервере не заданы TG_BOT_TOKEN и TG_CHAT_ID"})
                 return None
@@ -85,7 +85,10 @@ def make_handler(snipers: dict, token: str):
             if not user:
                 self._json(403, {"error": "Это приватный бот. Попросите владельца добавить ваш Telegram ID."})
                 return None
-            return snipers[str(user["id"])]
+            sn = reg.get(user["id"])
+            if sn is None:
+                self._json(403, {"error": "Доступ закрыт."})
+            return sn
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -141,11 +144,11 @@ def make_handler(snipers: dict, token: str):
     return H
 
 
-def serve(snipers: dict, token: str, port: int):
+def serve(reg, token: str, port: int):
     import threading
     import tgbot
-    threading.Thread(target=tgbot.poll, args=(snipers, token, public_url()),
+    threading.Thread(target=tgbot.poll, args=(reg, token, public_url()),
                      daemon=True, name="tgbot").start()
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(snipers, token))
-    log.info("панель слушает порт %s, пользователей: %s", port, len(snipers))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(reg, token))
+    log.info("панель слушает порт %s, пользователей: %s", port, len(reg.snipers))
     srv.serve_forever()
