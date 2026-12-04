@@ -27,7 +27,7 @@ from pathlib import Path
 
 from curl_cffi import requests
 
-from portals import AuthExpired, PortalsClient, PortalsError, fetch_auth_via_telegram
+from portals import AuthExpired, PortalsClient, PortalsError, RateLimited, fetch_auth_via_telegram
 import portfolio as pf
 from strategy import RiskState, Settings, evaluate
 
@@ -188,6 +188,8 @@ class Sniper:
         self.stopped = False  # set when the owner removes this user
         self.started = time.time()
         self.feed: deque[dict] = deque(maxlen=60)
+        self.comps_cache: dict[tuple, tuple[float, list]] = {}
+        self.backoff = 0.0
 
     # ---- risk: budget = money currently tied up in unsold gifts ----
     # Dry-run and live positions are counted separately, so switching to live
@@ -339,11 +341,19 @@ class Sniper:
             }
 
     # ---- buying ----
-    def comparables(self, lst):
-        if self.s.match_by == "model" and lst.model:
-            return self.client.search(collections=lst.name, model=lst.model,
-                                      sort="price_asc", limit=10)
-        return self.client.search(collections=lst.name, sort="price_asc", limit=10)
+    COMPS_TTL = 120  # seconds a market snapshot per collection/model is reused
+
+    def comparables(self, lst, fresh: bool = False):
+        model = lst.model if self.s.match_by == "model" and lst.model else None
+        key = (lst.name, model)
+        hit = self.comps_cache.get(key)
+        if not fresh and hit and time.time() - hit[0] < self.COMPS_TTL:
+            return hit[1]
+        comps = self.client.search(collections=lst.name, model=model, sort="price_asc", limit=10)
+        self.comps_cache[key] = (time.time(), comps)
+        if len(self.comps_cache) > 500:
+            self.comps_cache.clear()
+        return comps
 
     def scan(self):
         fresh = self.client.search(collections=self.collections or None, sort="latest",
@@ -352,14 +362,14 @@ class Sniper:
         for lst in fresh:
             if lst.id in self.seen or self.paused:
                 continue
+            if (lst.id in own or lst.price > self.s.max_price_per_gift
+                    or lst.price < self.s.min_price):
+                self.seen.add(lst.id)
+                self.state["seen"].append(lst.id)
+                continue
+            comps = self.comparables(lst)  # may raise RateLimited: the lot is retried next scan
             self.seen.add(lst.id)
             self.state["seen"].append(lst.id)
-            if lst.id in own:  # our own relisted gift
-                continue
-            if lst.price > self.s.max_price_per_gift or lst.price < self.s.min_price:
-                continue
-            time.sleep(0.3)  # be gentle with the API
-            comps = self.comparables(lst)
             with self.lock:
                 risk = self._risk()
                 d = evaluate(lst, comps, self.s, risk, time.time())
@@ -369,6 +379,14 @@ class Sniper:
                                   "number": lst.number, "price": lst.price, "ref": d.reference,
                                   "discount": d.discount, "buy": d.buy, "reason": d.reason,
                                   "url": lst.url(), "photo": lst.raw.get("photo_url")})
+            if d.buy and not self.dry_run:
+                # cached prices may be up to 2 min old: re-check the market before real money
+                comps = self.comparables(lst, fresh=True)
+                with self.lock:
+                    risk = self._risk()
+                    d = evaluate(lst, comps, self.s, risk, time.time())
+                if not d.buy:
+                    self.log.info("перепроверка: %s уже не выгоден (%s)", lst.title()[:50], d.reason)
             if d.buy:  # network calls happen outside the lock so the panel never freezes
                 self.execute(lst, d, risk)
         with self.lock:
@@ -551,7 +569,15 @@ class Sniper:
                 self.scan()
                 if once or time.time() - self.last_sync >= SYNC_EVERY:
                     self.sync()
-                errors, self.status, self.last_error = 0, "running", ""
+                errors, self.status, self.last_error, self.backoff = 0, "running", "", 0.0
+            except RateLimited as e:
+                self.backoff = min(600.0, max(30.0, self.backoff * 2, e.retry_after or 0))
+                self.status = "slow"
+                self.last_error = (f"Portals попросил запрашивать реже. Бот притормозил на "
+                                   f"{int(self.backoff)} сек и продолжит сам.")
+                self.log.warning("Portals 429, пауза %s сек", int(self.backoff))
+                self._sleep(self.backoff)
+                continue
             except AuthExpired:
                 self.log.warning("authData истёк")
                 if not self._refresh_auth():

@@ -4,7 +4,7 @@
 dry_run = true
 # Сразу выставлять купленный подарок на продажу
 auto_list = true
-poll_interval_sec = 5
+poll_interval_sec = 10
 
 # Какие коллекции отслеживать (пусто = все). Лучше брать ликвидные.
 collections = ["Lol Pop", "Snake Box", "Desk Calendar", "Jester Hat", "Homemade Cake"]

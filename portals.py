@@ -6,6 +6,8 @@ the Portals web app uses (also documented by the `portalsmp` library).
 from __future__ import annotations
 
 import re
+import threading
+import time
 from dataclasses import dataclass
 from urllib.parse import quote_plus
 
@@ -22,11 +24,34 @@ API_URL = (os.environ.get("PORTALS_API_URL") or "https://portal-market.com/api/"
 _parts = urlsplit(API_URL)
 SITE = f"{_parts.scheme}://{_parts.netloc}"
 
+# All users' bots share one server IP, so requests to Portals are spaced out
+# globally: at most one every MIN_INTERVAL seconds for the whole process.
+MIN_INTERVAL = float(os.environ.get("PORTALS_MIN_INTERVAL") or 1.2)
+_rl_lock = threading.Lock()
+_next_at = 0.0
+
+
+def _throttle():
+    global _next_at
+    with _rl_lock:
+        now = time.monotonic()
+        wait = _next_at - now
+        _next_at = max(now, _next_at) + MIN_INTERVAL
+    if wait > 0:
+        time.sleep(wait)
+
 
 class PortalsError(Exception):
     def __init__(self, status: int, text: str):
         super().__init__(f"HTTP {status}: {text[:300]}")
         self.status = status
+
+
+class RateLimited(PortalsError):
+    """Portals answered 429: too many requests from this server."""
+    def __init__(self, status: int, text: str, retry_after: float | None = None):
+        super().__init__(status, text)
+        self.retry_after = retry_after
 
 
 class AuthExpired(PortalsError):
@@ -101,8 +126,12 @@ class PortalsClient:
         }
 
     def _req(self, method: str, path: str, **kw):
+        _throttle()
         r = requests.request(method, API_URL + path, headers=self.headers,
                              impersonate="chrome", timeout=self.timeout, **kw)
+        if r.status_code == 429:
+            ra = r.headers.get("Retry-After")
+            raise RateLimited(429, r.text, float(ra) if ra and ra.replace(".", "", 1).isdigit() else None)
         if r.status_code in (401, 403):
             raise AuthExpired(r.status_code, r.text)
         if r.status_code not in (200, 204):

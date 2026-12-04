@@ -44,6 +44,7 @@
   .pill.running { color: var(--good); background: var(--good-soft); }
   .pill.running i { animation: pulse 1.6s infinite; }
   .pill.paused { color: var(--hint); background: var(--soft); }
+  .pill.slow { color: var(--warn); background: var(--warn-soft); }
   .pill.error, .pill.no_auth { color: var(--bad); background: var(--bad-soft); }
   @keyframes pulse { 50% { opacity: .3; } }
 
@@ -302,12 +303,13 @@ function render() {
   const st = S.status, now = Date.now() / 1000;
   const pill = $("pill");
   pill.className = "pill " + st;
-  pill.querySelector("span").textContent = { running: "Работает", paused: "Пауза", error: "Ошибка", no_auth: "Нет ключа" }[st] || st;
+  pill.querySelector("span").textContent = { running: "Работает", paused: "Пауза", error: "Ошибка", no_auth: "Нет ключа", slow: "Притормозил" }[st] || st;
   const me = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user.first_name : "";
   $("sub").textContent = `${me ? me + " · " : ""}${ago(S.last_scan_ago)}`;
 
   const ban = $("banner");
   ban.classList.toggle("show", !!S.error && st !== "paused");
+  ban.classList.toggle("warn", st === "slow");
   $("banner-text").textContent = S.error || "";
   $("banner-btn").hidden = st !== "no_auth";
 
